@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="css/dashboard.css">
     <link rel="stylesheet" href="css/inventory.css">
     <link rel="stylesheet" href="css/debts.css">
+    <link rel="stylesheet" href="css/orders.css">
     <link rel="stylesheet" href="css/reports.css">
     <link rel="stylesheet" href="css/ventures.css">
     <link rel="stylesheet" href="css/modals.css">
@@ -126,6 +127,7 @@
         <button class="nav-btn" data-view="dashboard"><span class="nav-icon">📊</span><span class="nav-label">Dashboard</span></button>
         <button class="nav-btn active" data-view="timeline"><span class="nav-icon">📅</span><span class="nav-label">Timeline</span></button>
         <button class="nav-btn" data-view="inventory"><span class="nav-icon">📦</span><span class="nav-label">Inventory</span></button>
+        <button class="nav-btn" data-view="orders"><span class="nav-icon">🧾</span><span class="nav-label">Orders</span></button>
         <button class="nav-btn" data-view="debts"><span class="nav-icon">💰</span><span class="nav-label">Debts</span></button>
         <button class="nav-btn" data-view="reports"><span class="nav-icon">📋</span><span class="nav-label">Reports</span></button>
         <button class="nav-btn" data-view="advisor"><span class="nav-icon">🧠</span><span class="nav-label">Advisor</span></button>
@@ -149,6 +151,8 @@
             <div id="inventory-list"></div>
         </section>
         
+        <section id="view-orders" class="view"><div id="orders-container"></div></section>
+
         <section id="view-debts" class="view">
             <button id="add-debt-btn" class="add-btn" style="margin-bottom:10px;">＋ Add Debt</button>
             <div id="debts-list"></div>
@@ -521,6 +525,7 @@
 <script src="js/advisor.js"></script>
 
 <!-- 11. MAIN APPLICATION (depends on everything above) -->
+<script src="js/orders.js"></script>
 <script src="js/app.js"></script>
 
 </body>

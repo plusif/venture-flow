@@ -76,6 +76,10 @@ function renderDashboard() {
     // ============================================
     // NEW: MEMORY CARD
     // ============================================
+    if (typeof OrdersEngine !== 'undefined' && AppState.orders && AppState.orders.length > 0) {
+        html += OrdersEngine.renderDashboardCard();
+    }
+
     if (typeof MemoryEngine !== 'undefined' && AppState.events.length > 0) {
         const memory = MemoryEngine.summarize(14);
         html += `

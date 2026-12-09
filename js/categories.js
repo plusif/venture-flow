@@ -26,10 +26,17 @@ const CATEGORIES = {
     ]
 };
 
+// Categories created automatically by the Orders module (not offered in the manual event form)
+const SYSTEM_CATEGORIES = {
+    order_payment: 'Order Payment',
+    order_cancelled: 'Order Cancelled',
+    order_refund: 'Order Refund'
+};
+
 function getCategoryLabel(value) {
     const all = [...CATEGORIES.friction, ...CATEGORIES.support];
     const found = all.find(c => c.value === value);
-    return found ? found.label : value;
+    return found ? found.label : (SYSTEM_CATEGORIES[value] || value);
 }
 
 function getCategoriesByType(type) {

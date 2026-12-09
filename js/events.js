@@ -252,6 +252,11 @@ async function saveEvent() {
         if (editId) {
             // Update existing
             eventData.id = parseInt(editId);
+            const linkedEv = AppState.events.find(e => e.id === eventData.id);
+            if (linkedEv && linkedEv.sourceKey) {
+                eventData.sourceKey = linkedEv.sourceKey;
+                eventData.orderId = linkedEv.orderId;
+            }
             try {
                 await window.db.put('events', eventData);
             } catch (e) {

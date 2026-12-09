@@ -166,6 +166,13 @@ async function deleteVenture(id) {
                     }
                 }
                 
+                var allOrders = await window.db.getAll('orders');
+                for (var o = 0; o < allOrders.length; o++) {
+                    if (allOrders[o].ventureId === id) {
+                        await window.db.delete('orders', allOrders[o].id);
+                    }
+                }
+
                 await window.db.delete('venture', id);
                 console.log('✅ Venture deleted from database');
             } catch (err) {
@@ -204,6 +211,7 @@ async function deleteVenture(id) {
             }
         }
         AppState.debts = newDebts;
+        AppState.orders = (AppState.orders || []).filter(function (od) { return od.ventureId !== id; });
         
         if (AppState.currentVentureId === id) {
             var newActive = AppState.ventures[0];

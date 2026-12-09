@@ -10,6 +10,7 @@ async function exportJSON() {
             events: AppState.events,
             inventory: AppState.inventory,
             debts: AppState.debts,
+            orders: AppState.orders,
             countdown: AppState.countdown,
             exportedAt: new Date().toISOString(),
             version: '2.0'

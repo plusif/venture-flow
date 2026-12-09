@@ -90,14 +90,14 @@ async function initApp() {
                 // Use in-memory data
                 AppState.events = [];
                 AppState.inventory = [];
-                AppState.debts = [];
+                AppState.debts = []; AppState.orders = [];
                 console.log('📦 Using memory data (empty)');
             }
         } else {
             // No venture selected, empty state
             AppState.events = [];
             AppState.inventory = [];
-            AppState.debts = [];
+            AppState.debts = []; AppState.orders = [];
         }
         
         AppState.initialized = true;
@@ -145,7 +145,7 @@ async function initApp() {
         AppState.ventures = [];
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = [];
+        AppState.debts = []; AppState.orders = [];
         AppState.currentVentureId = null;
         AppState.initialized = true;
         renderAll();
@@ -166,11 +166,15 @@ async function loadVentureDataFromDB(ventureId) {
         const allEvents = await window.db.getAll('events') || [];
         const allInventory = await window.db.getAll('inventory') || [];
         const allDebts = await window.db.getAll('debts') || [];
+        let allOrders = [];
+        try { allOrders = await window.db.getAll('orders') || []; }
+        catch (oe) { console.warn('⚠️ Could not load orders:', oe); }
         
         // Filter by ventureId
         AppState.events = allEvents.filter(e => e.ventureId === ventureId);
         AppState.inventory = allInventory.filter(i => i.ventureId === ventureId);
         AppState.debts = allDebts.filter(d => d.ventureId === ventureId);
+        AppState.orders = allOrders.filter(o => o.ventureId === ventureId);
         
         // Sort events by date
         AppState.events.sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -180,7 +184,7 @@ async function loadVentureDataFromDB(ventureId) {
         console.warn('⚠️ Error loading venture data:', e);
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = [];
+        AppState.debts = []; AppState.orders = [];
     }
 }
 
@@ -192,6 +196,7 @@ function renderAll() {
     renderDashboard();
     renderInventory();
     renderDebts();
+    renderOrders();
     renderReports();
     renderVentures();
     updateStatusBar();
@@ -230,6 +235,7 @@ async function switchVenture(id) {
             AppState.events = AppState.events.filter(e => e.ventureId === id);
             AppState.inventory = AppState.inventory.filter(i => i.ventureId === id);
             AppState.debts = AppState.debts.filter(d => d.ventureId === id);
+            AppState.orders = AppState.orders.filter(o => o.ventureId === id);
             AppState.events.sort((a, b) => new Date(a.date) - new Date(b.date));
         }
         
@@ -447,7 +453,7 @@ function handleLogout() {
         AppState.ventures = [];
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = [];
+        AppState.debts = []; AppState.orders = [];
         AppState.currentVentureId = null;
         renderAll();
         showToast('Logged out successfully', 'info');
@@ -767,6 +773,8 @@ function setupEventListeners() {
             if (view === 'reports') renderReports();
             if (view === 'ventures') renderVentures();
             if (view === 'advisor') renderAdvisor();
+            if (view === 'orders') renderOrders();
+            if (view === 'timeline') renderTimeline();
             
             // Update badge when switching to advisor
             if (view === 'advisor') {

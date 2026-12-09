@@ -8,6 +8,7 @@ var AppState = {
     events: [],
     inventory: [],
     debts: [],
+    orders: [],
     countdown: null,
     initialized: false,
     
@@ -15,6 +16,7 @@ var AppState = {
         this.events = [];
         this.inventory = [];
         this.debts = [];
+        this.orders = [];
     },
     
     hasVentureData: function() {
@@ -74,6 +76,12 @@ var AppState = {
         var sales = this.sales;
         for (var i = 0; i < sales.length; i++) {
             sum += (sales[i].amount || 0);
+        }
+        // Delivered orders count at their full value (their sale event carries 0 to avoid double counting)
+        if (typeof OrdersEngine !== 'undefined') {
+            for (var o = 0; o < this.orders.length; o++) {
+                if (this.orders[o].status === 'delivered') sum += OrdersEngine.total(this.orders[o]);
+            }
         }
         return sum;
     },

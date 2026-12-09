@@ -283,10 +283,16 @@ const Advisor = {
             });
         }
 
+        // === RULE 8: Orders ===
+        if (typeof OrdersEngine !== 'undefined') {
+            OrdersEngine.getAdvice().forEach(r => recommendations.push(r));
+        }
+
         // Sort by priority
         const priorityOrder = { '🔥 Urgent': 0, '⚡ Important': 1, '💡 Opportunity': 2 };
         recommendations.sort((a, b) => {
-            return (priorityOrder[a.priority] || 3) - (priorityOrder[b.priority] || 3);
+            // ?? (not ||): Urgent maps to 0, which || would wrongly treat as missing and sort last
+            return (priorityOrder[a.priority] ?? 3) - (priorityOrder[b.priority] ?? 3);
         });
         
         // Remove duplicates (by title)
