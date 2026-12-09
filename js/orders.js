@@ -41,6 +41,11 @@
         return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     }
     function parseDay(s) { return new Date(s + 'T00:00:00'); }
+    function ymd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+    function shiftDay(s, n) { const d = parseDay(s); d.setDate(d.getDate() + n); return ymd(d); }
+    function dateOf(iso) { try { return iso ? ymd(new Date(iso)) : ''; } catch (e) { return ''; } }
+    // An entry is "late" when its date is earlier than the day it was recorded
+    const isLate = e => !!(e && e.loggedOn && e.date < e.loggedOn);
     function daysBetween(a, b) { return Math.round((parseDay(b) - parseDay(a)) / 86400000); }
     function shortDate(s) {
         try { return parseDay(s).toLocaleDateString('en-KE', { day: 'numeric', month: 'short' }); }
@@ -448,8 +453,8 @@
         const moneyLine = (o.status === 'cancelled' || o.status === 'terminated')
             ? '<span>Value ' + money(total) + '</span><span>Kept ' + money(net) + '</span>'
             : '<span>Value ' + money(total) + '</span><span>Paid ' + money(net) + '</span><span class="' + (out > 0 ? 'owed' : 'ok') + '">' + (out > 0 ? 'Owes ' + money(out) : 'Paid in full') + '</span>';
-        return '<div class="order-card st-' + st.cls + '" data-oact="open" data-id="' + o.id + '">' +
-            '<div class="oc-top"><div><span class="oc-no">' + esc(o.orderNo) + '</span><div class="oc-client">' + esc(o.clientName) + '</div></div>' +
+        return '<div class="order-card st-' + st.cls + (o.lateEntry ? ' is-late' : '') + '" data-oact="open" data-id="' + o.id + '">' +
+            '<div class="oc-top"><div><span class="oc-no">' + esc(o.orderNo) + '</span>' + (o.lateEntry ? ' <span class="o-late-tag">📝 Late entry</span>' : '') + '<div class="oc-client">' + esc(o.clientName) + '</div></div>' +
             '<span class="o-badge ' + st.cls + '">' + st.label + '</span></div>' +
             '<div class="oc-items">' + esc(itemsSummary(o)) + '</div>' +
             '<div class="o-steps">' + steps + '</div>' +
@@ -479,7 +484,8 @@
             return '<button type="button" class="o-chip ' + (ui.filter === f[0] ? 'on' : '') + '" data-oact="filter" data-f="' + f[0] + '">' + f[1] + ' <b>' + n + '</b></button>';
         }).join('');
 
-        let html = '<button type="button" class="add-btn" data-oact="new" style="margin-bottom:10px;">＋ New Order</button>' +
+        let html = '<div class="o-addrow"><button type="button" class="add-btn" data-oact="new">＋ New Order</button>' +
+            '<button type="button" class="add-btn secondary" data-oact="new-late">📝 Late Entry</button></div>' +
             '<div class="o-summary">' +
             '<div><b>' + s.active + '</b><span>Active</span></div>' +
             '<div class="' + (s.overdue ? 'bad' : '') + '"><b>' + s.overdue + '</b><span>Overdue</span></div>' +
@@ -569,8 +575,8 @@
         return '<div class="o-sec"><h4>Items <button type="button" class="o-link" data-oact="edit">Edit</button></h4>' + rows + '</div>';
     }
 
-    function entryRow(kind, eid, main, sub, amt) {
-        return '<div class="o-row"><div class="o-row-main"><b>' + main + '</b><small>' + sub + '</small></div>' +
+    function entryRow(kind, eid, main, sub, amt, late) {
+        return '<div class="o-row"><div class="o-row-main"><b>' + main + '</b><small>' + (late ? '<span class="o-late-tag">📝 Late</span> ' : '') + sub + '</small></div>' +
             '<div class="o-row-amt">' + (amt || '') + '</div>' +
             '<div class="o-row-btns"><button type="button" class="edit-btn-sm" data-oact="e-edit" data-kind="' + kind + '" data-eid="' + eid + '" aria-label="Edit">✎</button>' +
             '<button type="button" class="delete-btn" data-oact="e-del" data-kind="' + kind + '" data-eid="' + eid + '" aria-label="Delete">✕</button></div></div>';
@@ -583,7 +589,7 @@
         h += list.length ? list.map(p => entryRow('payment', p.id,
             labels[p.id] + ' · ' + shortDate(p.date),
             esc((METHOD_LABEL[p.method] || 'Cash') + (p.ref ? ' · ' + p.ref : '') + (p.note ? ' · ' + p.note : '')),
-            '<span class="support">' + money(p.amount) + '</span>')).join('') : '<p class="o-none">No payment received yet.</p>';
+            '<span class="support">' + money(p.amount) + '</span>', isLate(p))).join('') : '<p class="o-none">No payment received yet.</p>';
         if (o.refund) {
             h += '<div class="o-row"><div class="o-row-main"><b>Refund · ' + shortDate(o.refund.date) + '</b></div><div class="o-row-amt"><span class="friction">− ' + money(o.refund.amount) + '</span></div></div>';
         }
@@ -595,7 +601,7 @@
         let h = '<div class="o-sec"><h4>Materials &amp; costs <button type="button" class="o-link" data-oact="cost">＋ Add</button></h4>';
         h += list.length ? list.map(c => entryRow('cost', c.id,
             esc(c.item), shortDate(c.date) + ' · ' + (COST_LABEL[c.category] || 'Other') + (c.supplier ? ' · ' + esc(c.supplier) : ''),
-            '<span class="friction">' + money(c.amount) + '</span>')).join('') : '<p class="o-none">No costs logged yet.</p>';
+            '<span class="friction">' + money(c.amount) + '</span>', isLate(c))).join('') : '<p class="o-none">No costs logged yet.</p>';
         return h + '</div>';
     }
 
@@ -626,7 +632,7 @@
         }
         h += log.length ? log.map(p => entryRow('progress', p.id,
             shortDate(p.date) + ' · ' + (num(p.units) ? '+' + p.units + ' made' : 'no units') + (num(p.hours) ? ' · ' + p.hours + 'h' : ''),
-            esc(p.note || ''), '')).join('') : '<p class="o-none">Nothing logged yet. Log what you make each day.</p>';
+            esc(p.note || ''), '', isLate(p))).join('') : '<p class="o-none">Nothing logged yet. Log what you make each day.</p>';
         return h + '</div>';
     }
 
@@ -637,8 +643,9 @@
             r('Phone', o.clientPhone ? '<a class="o-tel" href="tel:' + esc(o.clientPhone.replace(/[^\d+]/g, '')) + '">' + esc(o.clientPhone) + '</a>' : '') +
             r('Deliver to', esc(o.address)) +
             r('Ordered', formatDate(o.orderDate)) +
+            (o.lateEntry && o.createdAt ? r('Recorded on', formatDate(dateOf(o.createdAt))) : '') +
             r('Due', o.dueDate ? formatDate(o.dueDate) : '') +
-            (o.delivered ? r('Delivered', formatDate(o.delivered.date) + (o.delivered.receivedBy ? ' · ' + esc(o.delivered.receivedBy) : '')) : '') +
+            (o.delivered ? r('Delivered', formatDate(o.delivered.date) + (o.delivered.receivedBy ? ' · ' + esc(o.delivered.receivedBy) : '') + (isLate(o.delivered) ? ' · 📝 late entry' : '')) : '') +
             (o.completedDate ? r('Completed', formatDate(o.completedDate)) : '') +
             (o.notes ? '<p class="o-notes">' + esc(o.notes) + '</p>' : '') + '</div>';
     }
@@ -660,7 +667,7 @@
         if (!o || !el) return;
         const st = stateOf(o, localToday());
         el.innerHTML =
-            '<div class="modal-header"><div><h2>' + esc(o.orderNo) + ' · ' + esc(o.clientName) + '</h2><span class="o-badge ' + st.cls + '">' + st.label + '</span></div>' +
+            '<div class="modal-header"><div><h2>' + esc(o.orderNo) + ' · ' + esc(o.clientName) + '</h2><span class="o-badge ' + st.cls + '">' + st.label + '</span>' + (o.lateEntry ? ' <span class="o-late-tag">📝 Late entry</span>' : '') + '</div>' +
             '<button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
             secPipeline(o) + secActions(o) + secMoney(o) + secProgress(o) + secPayments(o) + secCosts(o) + secItems(o) + secInfo(o) + secHistory(o) +
             '<button type="button" class="o-btn danger o-delete" data-oact="delete">Delete this order</button>';
@@ -681,21 +688,26 @@
             '<input class="oi-spec" placeholder="Size, wood, colour, finish…" value="' + esc(i.spec || '') + '"></div>';
     }
 
-    function openForm(id) {
+    function openForm(id, late) {
         const o = id != null ? getOrder(id) : null;
         ui.formEditId = o ? o.id : null;
         const t = localToday();
+        const asLate = !!late && !o;
+        const yest = shiftDay(t, -1);
+        const dateVal = o ? o.orderDate : (asLate ? yest : t);
         const clients = [...new Set(orders().map(x => x.clientName).filter(Boolean))];
         const items = o && o.items.length ? o.items.map(itemRow).join('') : itemRow({ qty: 1 });
         body('order-form-modal').innerHTML =
-            '<div class="modal-header"><h2>' + (o ? 'Edit ' + esc(o.orderNo) : 'New order') + '</h2><button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
+            '<div class="modal-header"><h2>' + (o ? 'Edit ' + esc(o.orderNo) : (asLate ? 'Late entry order' : 'New order')) + '</h2><button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
             '<form id="o-form" autocomplete="off">' +
+            (asLate ? '<p class="o-late-note">📝 Record an order that was taken earlier. Pick the day it was registered and add the deposit if one was paid. Then log materials, progress and delivery with their own past dates.</p>' : '') +
             '<div class="form-group"><label for="of-client">Client name</label><input id="of-client" list="of-clients" required value="' + esc(o ? o.clientName : '') + '" placeholder="e.g. Alan">' +
             '<datalist id="of-clients">' + clients.map(c => '<option value="' + esc(c) + '">').join('') + '</datalist></div>' +
             '<div class="form-row"><div class="form-group"><label for="of-phone">Phone</label><input id="of-phone" type="tel" value="' + esc(o ? o.clientPhone : '') + '" placeholder="07…"></div>' +
             '<div class="form-group"><label for="of-address">Deliver to</label><input id="of-address" value="' + esc(o ? o.address : '') + '" placeholder="Area / address"></div></div>' +
-            '<div class="form-row"><div class="form-group"><label for="of-date">Order date</label><input id="of-date" type="date" required min="' + originDate() + '" max="' + t + '" value="' + (o ? o.orderDate : t) + '"></div>' +
+            '<div class="form-row"><div class="form-group"><label for="of-date">Order date</label><input id="of-date" type="date" required min="' + originDate() + '" max="' + (asLate ? yest : t) + '" value="' + dateVal + '"></div>' +
             '<div class="form-group"><label for="of-due">Due date</label><input id="of-due" type="date" value="' + esc(o ? o.dueDate : '') + '"></div></div>' +
+            '<p id="of-date-hint" class="o-hint"></p>' +
             '<div class="form-group"><label>Items</label><div id="of-items">' + items + '</div>' +
             '<button type="button" class="o-btn" data-oact="add-item" style="margin-top:6px;">＋ Add another item</button></div>' +
             '<div class="form-row"><div class="form-group"><label for="of-discount">Discount (Ksh)</label><input id="of-discount" type="number" min="0" step="1" value="' + esc(o ? o.discount || '' : '') + '" placeholder="0"></div>' +
@@ -703,11 +715,29 @@
             (o ? '' : '<div class="o-dep"><label>Deposit received now (optional)</label><div class="form-row">' +
                 '<div class="form-group"><input id="of-dep" type="number" min="0" step="1" placeholder="Amount"></div>' +
                 '<div class="form-group"><select id="of-dep-method"><option value="mpesa">M-Pesa</option><option value="cash">Cash</option><option value="bank">Bank</option><option value="other">Other</option></select></div></div>' +
-                '<div class="form-group"><input id="of-dep-ref" placeholder="Reference, e.g. M-Pesa code"></div></div>') +
+                '<div class="form-row"><div class="form-group"><label for="of-dep-date">Deposit date</label><input id="of-dep-date" type="date" min="' + dateVal + '" max="' + t + '" value="' + dateVal + '"></div>' +
+                '<div class="form-group"><label for="of-dep-ref">Reference</label><input id="of-dep-ref" placeholder="M-Pesa code"></div></div></div>') +
             '<div class="form-group"><label for="of-notes">Notes</label><textarea id="of-notes" rows="2" placeholder="Anything agreed with the client">' + esc(o ? o.notes : '') + '</textarea></div>' +
             '<button type="submit" class="submit-btn">' + (o ? 'Save changes' : 'Register order') + '</button></form>';
         updateFormTotal();
+        updateDateHint();
         openModal('order-form-modal');
+    }
+
+    function updateDateHint() {
+        const el = document.getElementById('of-date-hint');
+        if (!el) return;
+        const d = val('of-date'), late = d && d < localToday();
+        el.className = 'o-hint' + (late ? ' warn' : '');
+        el.textContent = late ? '📝 Late entry: this order will be marked as recorded after ' + formatDate(d) + '.' : 'Dated today.';
+    }
+    // Keep the deposit date in step with the order date until the user sets it themselves
+    function syncDepDate() {
+        const el = document.getElementById('of-dep-date');
+        if (!el) return;
+        const d = val('of-date');
+        if (d) el.min = d;
+        if (!el.dataset.touched && d) el.value = d;
     }
 
     function updateFormTotal() {
@@ -740,10 +770,20 @@
         if (dueDate && dueDate < orderDate) return toast('The due date is before the order date', 'error');
         const sub = items.reduce((s, i) => s + i.qty * i.unitPrice, 0);
         if (discount < 0 || discount > sub) return toast('The discount cannot be more than the items total', 'error');
+        const dep = num(val('of-dep')), depDate = val('of-dep-date') || orderDate;
+        if (dep > 0) {
+            if (depDate < orderDate) return toast('The deposit date is before the order date', 'error');
+            if (depDate > t) return toast('The deposit date cannot be in the future', 'error');
+            if (dep > Math.max(0, sub - discount)) return toast('The deposit is more than the order value', 'error');
+        }
+        // Late = dated earlier than the day it is recorded (for edits, the day it was first recorded)
+        const existing = ui.formEditId != null ? getOrder(ui.formEditId) : null;
+        const recordedOn = existing ? (dateOf(existing.createdAt) || t) : t;
 
         const data = {
             clientName: client, clientPhone: val('of-phone').trim(), address: val('of-address').trim(),
-            orderDate: orderDate, dueDate: dueDate || '', items: items, discount: discount, notes: val('of-notes').trim()
+            orderDate: orderDate, dueDate: dueDate || '', items: items, discount: discount, notes: val('of-notes').trim(),
+            lateEntry: orderDate < recordedOn
         };
 
         if (ui.formEditId != null) {
@@ -765,10 +805,9 @@
         catch (e) { console.warn('DB add (orders) failed, memory only:', e); o.id = Date.now() * 1000 + Math.floor(Math.random() * 1000); }
         orders().push(o);
 
-        const dep = num(val('of-dep'));
         if (dep > 0) {
-            o.payments.push({ id: genId(), date: orderDate, amount: dep, method: val('of-dep-method') || 'cash', ref: val('of-dep-ref').trim(), note: '' });
-            advanceTo(o, 'deposit', orderDate);
+            o.payments.push({ id: genId(), date: depDate, amount: dep, method: val('of-dep-method') || 'cash', ref: val('of-dep-ref').trim(), note: '', loggedOn: t });
+            advanceTo(o, 'deposit', depDate);
         }
         closeModal('order-form-modal');
         ui.detailId = o.id;
@@ -826,7 +865,8 @@
         if (date < originDate()) return toast('The date is before the venture started', 'error');
         const upsert = (list, rec) => {
             const i = en.entryId ? list.findIndex(x => x.id === en.entryId) : -1;
-            if (i > -1) list[i] = rec; else list.push(rec);
+            if (i > -1) { rec.loggedOn = list[i].loggedOn; list[i] = rec; }
+            else { rec.loggedOn = t; list.push(rec); }
         };
         const id = en.entryId || genId();
 
@@ -915,9 +955,9 @@
         if (a.kind === 'deliver') {
             const by = val('oa-by').trim(), pay = num(val('oa-pay'));
             if (pay > Core.outstanding(o)) return toast('Payment is more than the balance', 'error');
-            if (pay > 0) o.payments.push({ id: genId(), date: date, amount: pay, method: val('oa-method') || 'cash', ref: '', note: 'Paid on delivery' });
+            if (pay > 0) o.payments.push({ id: genId(), date: date, amount: pay, method: val('oa-method') || 'cash', ref: '', note: 'Paid on delivery', loggedOn: t });
             o.status = 'delivered'; o.stage = 'delivered';
-            o.delivered = { date: date, receivedBy: by, note: val('oa-note').trim() };
+            o.delivered = { date: date, receivedBy: by, note: val('oa-note').trim(), loggedOn: t };
             o.stageHistory.push({ stage: 'delivered', date: date });
             stampStatus(o, date, 'Delivered' + (by ? ' to ' + by : ''), 'delivered');
             msg = '🚚 ' + o.orderNo + ' delivered';
@@ -1004,14 +1044,14 @@
         return '"' + s.replace(/"/g, '""') + '"';
     }
     function exportOrdersCSV() {
-        const head = ['Order', 'Client', 'Phone', 'Ordered', 'Due', 'Items', 'Units', 'Value', 'Received', 'Refunded', 'Balance', 'Costs', 'Profit', 'Stage', 'Status', 'Delivered', 'Completed'];
+        const head = ['Order', 'Client', 'Phone', 'Ordered', 'Due', 'Items', 'Units', 'Value', 'Received', 'Refunded', 'Balance', 'Costs', 'Profit', 'Stage', 'Status', 'Delivered', 'Completed', 'Late entry'];
         const rows = orders().map(o => {
             const total = Core.total(o), c = Core.costs(o).total, closedOut = o.status === 'cancelled' || o.status === 'terminated';
             return [o.orderNo, o.clientName, o.clientPhone, o.orderDate, o.dueDate,
                 (o.items || []).map(i => i.qty + ' x ' + i.name + ' @ ' + i.unitPrice).join('; '), Core.units(o), total,
                 Core.paid(o), Core.refunded(o), Core.outstanding(o), c, (closedOut ? Core.netPaid(o) : total) - c,
                 STAGES[Core.stageIndex(o.stage)].label, stateOf(o, localToday()).label,
-                o.delivered ? o.delivered.date : '', o.completedDate || ''];
+                o.delivered ? o.delivered.date : '', o.completedDate || '', o.lateEntry ? 'Yes' : 'No'];
         });
         const csv = [head].concat(rows).map(r => r.map(csvCell).join(',')).join('\n');
         if (typeof downloadFile === 'function') downloadFile(csv, 'venture-flow-orders.csv', 'text/csv');
@@ -1035,7 +1075,8 @@
             const o = getOrder(act === 'open' ? id : ui.detailId);
 
             switch (act) {
-                case 'new': openForm(null); break;
+                case 'new': openForm(null, false); break;
+                case 'new-late': openForm(null, true); break;
                 case 'open': openDetail(id); break;
                 case 'filter': ui.filter = el.dataset.f; renderOrders(); break;
                 case 'export': exportOrdersCSV(); break;
@@ -1077,6 +1118,8 @@
         document.addEventListener('input', ev => {
             const t = ev.target;
             if (t.id === 'o-search') { ui.query = t.value; renderOrders(); }
+            else if (t.id === 'of-date') { updateDateHint(); syncDepDate(); }
+            else if (t.id === 'of-dep-date') { t.dataset.touched = '1'; }
             else if (t.closest && t.closest('#o-form') && (t.classList.contains('oi-qty') || t.classList.contains('oi-price') || t.id === 'of-discount')) updateFormTotal();
         });
 

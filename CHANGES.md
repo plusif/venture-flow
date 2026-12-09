@@ -51,3 +51,10 @@ More opens a sheet with every section in two groups:
 - Review and manage: Dashboard, Advisor, Reports, Ventures
 When you are on a section that is not in the bar (for example Debts), the More button shows that section's icon and name.
 The Advisor badge shows on the bar. Wider screens keep the original top menu. app.js is unchanged for this.
+
+## Late entry orders
+Orders now have a **📝 Late Entry** button next to **＋ New Order**, like the Timeline.
+- Opens the order form for a past day (defaults to yesterday, today is not allowed) with a deposit date field.
+- Any order dated before the day it is recorded is flagged "📝 Late entry": dashed card, badge, "Recorded on" in its details, and its Timeline events are marked late too.
+- Backfill the rest with the normal buttons, using past dates: materials, daily progress, payments, delivery. Each entry recorded after its own date shows a "📝 Late" tag.
+- Editing a late order keeps its flag. The CSV export has a "Late entry" column.

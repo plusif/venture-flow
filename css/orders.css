@@ -213,3 +213,33 @@
 @media (prefers-reduced-motion: reduce) {
     .o-pipe-step.cur .o-pipe-dot { box-shadow: none; }
 }
+
+/* ---- late entries (same language as late events on the Timeline) ---- */
+.o-addrow { display: flex; gap: 8px; margin-bottom: 10px; }
+.o-addrow .add-btn { flex: 1; margin: 0; }
+.o-late-tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 8px;
+    border-radius: 10px;
+    background: #3a2a1a;
+    color: var(--warning);
+}
+.order-card.is-late {
+    border-top-style: dashed;
+    border-right-style: dashed;
+    border-bottom-style: dashed;
+    border-top-color: rgba(243, 156, 18, 0.5);
+    border-right-color: rgba(243, 156, 18, 0.5);
+    border-bottom-color: rgba(243, 156, 18, 0.5);
+}
+.o-late-note {
+    font-size: 12px;
+    color: var(--warning);
+    background: rgba(243, 156, 18, 0.08);
+    border: 1px dashed rgba(243, 156, 18, 0.4);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+}
