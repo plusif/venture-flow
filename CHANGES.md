@@ -1,4 +1,4 @@
-# Venture Flow: Orders update
+# Venture Flow: Orders + phone navigation update
 
 Copy these files into your repo, keeping the same folders, then commit and push:
 
@@ -10,13 +10,16 @@ Browsers keep the old files cached. If you ever add the service worker, bump CAC
 The first load after the update upgrades the local database to version 5 (adds the `orders` store). Existing data is untouched.
 
 ## New files
+- js/nav.js        phone navigation controller (bottom bar, More sheet, active state, Advisor badge)
+- css/bottom-nav.css bottom bar and More sheet styles (phones only, screens up to 600px wide)
 - js/orders.js   the whole Orders feature (list, detail, tracker, payments, costs, events, advisor rules, dashboard card, CSV export)
 - css/orders.css styles
 
 ## Small edits to existing files
 | File | Change |
 |---|---|
-| index.html | orders.css link, Orders tab button, `view-orders` section, orders.js script (before app.js) |
+| index.html | orders.css and bottom-nav.css links, Orders tab button, `view-orders` section, bottom bar + More sheet markup, `viewport-fit=cover`, orders.js (before app.js) and nav.js (after app.js) |
+| css/style.css | `#app` also gets `height: 100dvh` so the bottom bar is not hidden behind the phone browser toolbar |
 | js/database.js | DB version 4 -> 5, new `orders` store |
 | js/state.js | `AppState.orders`; delivered orders count in `totalSalesAmount` |
 | js/categories.js | labels for the 3 system categories orders create |
@@ -40,3 +43,11 @@ The first load after the update upgrades the local database to version 5 (adds t
 
 Net position therefore equals real cash: money received minus money spent.
 Editing or deleting an order entry updates or removes its timeline event automatically.
+
+## Phone navigation
+On screens up to 600px wide the top menu is replaced by a bottom bar: Timeline, Orders, Dashboard, Advisor and More.
+More opens a sheet with every section in two groups:
+- Daily work: Timeline, Orders, Inventory, Debts
+- Review and manage: Dashboard, Advisor, Reports, Ventures
+When you are on a section that is not in the bar (for example Debts), the More button shows that section's icon and name.
+The Advisor badge shows on the bar. Wider screens keep the original top menu. app.js is unchanged for this.

@@ -1,0 +1,127 @@
+/* ========================================
+   PHONE NAVIGATION
+   Bottom tab bar + grouped "More" sheet.
+   On screens wider than 600px the original top menu is kept.
+   ======================================== */
+:root { --bnav-h: 58px; }
+
+#bottom-nav,
+#more-sheet { display: none; }
+
+@media (max-width: 600px) {
+    #main-nav { display: none; }
+
+    /* ---- tab bar ---- */
+    #bottom-nav {
+        display: flex;
+        position: relative;
+        z-index: 60;
+        flex-shrink: 0;
+        background: var(--primary-dark);
+        border-top: 1px solid #2c3e50;
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    .bnav-btn {
+        flex: 1;
+        position: relative;
+        min-height: var(--bnav-h);
+        padding: 8px 2px 6px;
+        background: transparent;
+        color: var(--gray-500);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 2px;
+        border: 0;
+        border-top: 3px solid transparent;
+        border-bottom: 0;
+        min-width: 0;
+    }
+    #bottom-nav .nav-icon { font-size: 21px; line-height: 1; }
+    #bottom-nav .nav-label { font-size: 11px; letter-spacing: 0; white-space: nowrap; }
+    .bnav-btn.active { color: var(--support); border-top-color: var(--support); border-bottom-color: transparent; }
+    .bnav-btn:focus-visible,
+    .sheet-tile:focus-visible { outline: 2px solid var(--support); outline-offset: -3px; }
+
+    /* Advisor badge sits on the icon corner instead of beside the label */
+    .bnav-btn .advisor-badge {
+        position: absolute;
+        top: 4px;
+        left: calc(50% + 6px);
+        margin: 0 !important;
+        font-size: 10px !important;
+        line-height: 15px !important;
+        padding: 0 5px !important;
+        min-width: 15px !important;
+    }
+
+    /* ---- More sheet ---- */
+    #more-sheet {
+        display: block;
+        position: absolute;
+        inset: 0;
+        z-index: 50;
+        visibility: hidden;
+        pointer-events: none;
+    }
+    #more-sheet.open { visibility: visible; pointer-events: auto; }
+    .sheet-backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.55);
+        opacity: 0;
+        transition: opacity 0.2s ease;
+    }
+    #more-sheet.open .sheet-backdrop { opacity: 1; }
+    .sheet-panel {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: calc(var(--bnav-h) + env(safe-area-inset-bottom, 0px));
+        background: var(--primary);
+        border-top: 1px solid #2c3e50;
+        border-radius: 16px 16px 0 0;
+        padding: 14px 12px 12px;
+        transform: translateY(24px);
+        opacity: 0;
+        transition: transform 0.22s ease, opacity 0.2s ease;
+    }
+    #more-sheet.open .sheet-panel { transform: translateY(0); opacity: 1; }
+
+    .sheet-group + .sheet-group { margin-top: 14px; }
+    .sheet-group h3 {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--gray-500);
+        margin: 0 4px 8px;
+    }
+    .sheet-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .sheet-tile {
+        position: relative;
+        min-height: 68px;
+        padding: 8px 2px;
+        flex: none;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        background: var(--primary-dark);
+        border: 1px solid #2c3e50;
+        border-bottom: 1px solid #2c3e50;
+        border-radius: 12px;
+        color: var(--gray-300);
+    }
+    .sheet-tile .nav-icon { font-size: 22px; line-height: 1; }
+    .sheet-tile .nav-label { font-size: 12px; }
+    .sheet-tile.active { border-color: var(--support); color: var(--support); border-bottom-color: var(--support); }
+    .sheet-tile .advisor-badge { position: absolute; top: 4px; right: 6px; margin: 0 !important; }
+
+    /* The tab bar now takes the bottom edge, so content needs less clearance */
+    .view { padding-bottom: 24px; }
+}
+
+@media (max-width: 600px) and (prefers-reduced-motion: reduce) {
+    .sheet-backdrop, .sheet-panel { transition: none; }
+}
