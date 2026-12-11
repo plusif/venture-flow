@@ -9,6 +9,7 @@ var AppState = {
     inventory: [],
     debts: [],
     orders: [],
+    orderItems: [],
     countdown: null,
     initialized: false,
     
@@ -17,6 +18,7 @@ var AppState = {
         this.inventory = [];
         this.debts = [];
         this.orders = [];
+        this.orderItems = [];
     },
     
     hasVentureData: function() {

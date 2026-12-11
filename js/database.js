@@ -3,7 +3,7 @@
 // ============================================
 
 const DB_NAME = 'RealityFlowDB';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 
 let dbInstance = null;
 let dbReady = false;
@@ -23,6 +23,7 @@ function openDB() {
                     { name: 'inventory', keyPath: 'id', indexes: ['ventureId', 'status'] },
                     { name: 'debts', keyPath: 'id', indexes: ['ventureId', 'repaid'] },
                     { name: 'orders', keyPath: 'id', indexes: ['ventureId', 'status'] },
+                    { name: 'orderItems', keyPath: 'id', indexes: ['orderId', 'ventureId'] },
                     { name: 'countdown', keyPath: 'id', indexes: [] }
                 ];
                 

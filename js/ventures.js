@@ -166,6 +166,12 @@ async function deleteVenture(id) {
                     }
                 }
                 
+                var allOrderItems = await window.db.getAll('orderItems');
+                for (var oi = 0; oi < allOrderItems.length; oi++) {
+                    if (allOrderItems[oi].ventureId === id) {
+                        await window.db.delete('orderItems', allOrderItems[oi].id);
+                    }
+                }
                 var allOrders = await window.db.getAll('orders');
                 for (var o = 0; o < allOrders.length; o++) {
                     if (allOrders[o].ventureId === id) {
@@ -212,6 +218,7 @@ async function deleteVenture(id) {
         }
         AppState.debts = newDebts;
         AppState.orders = (AppState.orders || []).filter(function (od) { return od.ventureId !== id; });
+        AppState.orderItems = (AppState.orderItems || []).filter(function (it) { return it.ventureId !== id; });
         
         if (AppState.currentVentureId === id) {
             var newActive = AppState.ventures[0];

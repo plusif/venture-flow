@@ -90,14 +90,14 @@ async function initApp() {
                 // Use in-memory data
                 AppState.events = [];
                 AppState.inventory = [];
-                AppState.debts = []; AppState.orders = [];
+                AppState.debts = []; AppState.orders = []; AppState.orderItems = [];
                 console.log('📦 Using memory data (empty)');
             }
         } else {
             // No venture selected, empty state
             AppState.events = [];
             AppState.inventory = [];
-            AppState.debts = []; AppState.orders = [];
+            AppState.debts = []; AppState.orders = []; AppState.orderItems = [];
         }
         
         AppState.initialized = true;
@@ -145,7 +145,7 @@ async function initApp() {
         AppState.ventures = [];
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = []; AppState.orders = [];
+        AppState.debts = []; AppState.orders = []; AppState.orderItems = [];
         AppState.currentVentureId = null;
         AppState.initialized = true;
         renderAll();
@@ -167,6 +167,9 @@ async function loadVentureDataFromDB(ventureId) {
         const allInventory = await window.db.getAll('inventory') || [];
         const allDebts = await window.db.getAll('debts') || [];
         let allOrders = [];
+        let allOrderItems = [];
+        try { allOrderItems = await window.db.getAll('orderItems') || []; }
+        catch (ie) { console.warn('⚠️ Could not load order items:', ie); }
         try { allOrders = await window.db.getAll('orders') || []; }
         catch (oe) { console.warn('⚠️ Could not load orders:', oe); }
         
@@ -175,6 +178,7 @@ async function loadVentureDataFromDB(ventureId) {
         AppState.inventory = allInventory.filter(i => i.ventureId === ventureId);
         AppState.debts = allDebts.filter(d => d.ventureId === ventureId);
         AppState.orders = allOrders.filter(o => o.ventureId === ventureId);
+        AppState.orderItems = allOrderItems.filter(i => i.ventureId === ventureId);
         
         // Sort events by date
         AppState.events.sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -184,7 +188,7 @@ async function loadVentureDataFromDB(ventureId) {
         console.warn('⚠️ Error loading venture data:', e);
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = []; AppState.orders = [];
+        AppState.debts = []; AppState.orders = []; AppState.orderItems = [];
     }
 }
 
@@ -236,6 +240,7 @@ async function switchVenture(id) {
             AppState.inventory = AppState.inventory.filter(i => i.ventureId === id);
             AppState.debts = AppState.debts.filter(d => d.ventureId === id);
             AppState.orders = AppState.orders.filter(o => o.ventureId === id);
+            AppState.orderItems = AppState.orderItems.filter(i => i.ventureId === id);
             AppState.events.sort((a, b) => new Date(a.date) - new Date(b.date));
         }
         
@@ -453,7 +458,7 @@ function handleLogout() {
         AppState.ventures = [];
         AppState.events = [];
         AppState.inventory = [];
-        AppState.debts = []; AppState.orders = [];
+        AppState.debts = []; AppState.orders = []; AppState.orderItems = [];
         AppState.currentVentureId = null;
         renderAll();
         showToast('Logged out successfully', 'info');

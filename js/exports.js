@@ -11,6 +11,7 @@ async function exportJSON() {
             inventory: AppState.inventory,
             debts: AppState.debts,
             orders: AppState.orders,
+            orderItems: AppState.orderItems,
             countdown: AppState.countdown,
             exportedAt: new Date().toISOString(),
             version: '2.0'

@@ -1,13 +1,18 @@
 // ============================================
-// ORDERS MODULE
-// Client orders from registration to completion:
-// registered -> deposit -> materials -> making (daily progress)
-// -> ready -> delivered -> paid in full = complete
-// Side exits: postponed, cancelled, terminated
+// ORDERS MODULE (v2)
 //
-// Every money movement is mirrored into the Timeline as a linked
-// event (sourceKey "order:<id>:<key>") so Net Position, Dashboard and
-// Advisor stay correct and nothing is counted twice.
+// Two linked objects:
+//   ORDER      the agreement between the workshop and the client:
+//              client, dates, payments, delivery, status, shared costs.
+//   ORDER ITEM what is being made (stored in its own table "orderItems"):
+//              description, measurements, materials & other costs,
+//              daily progress, aggregate production cost.
+//
+// Money movements are mirrored into the Timeline as linked events
+// (sourceKey "order:<id>:<key>") so Net Position, Dashboard and Advisor
+// stay correct and nothing is counted twice.
+//
+// The list screens (cards, tables, Gantt chart) live in orders-views.js.
 // ============================================
 (function () {
     'use strict';
@@ -24,54 +29,77 @@
     const STATUS_LABEL = { active: 'Active', postponed: 'Postponed', cancelled: 'Cancelled', terminated: 'Terminated', delivered: 'Delivered' };
     const COST_LABEL = { material: 'Materials', labour: 'Labour', transport: 'Transport', other: 'Other' };
     const METHOD_LABEL = { cash: 'Cash', mpesa: 'M-Pesa', bank: 'Bank', other: 'Other' };
-    const FILTERS = [
-        ['all', 'All'], ['active', 'Active'], ['overdue', 'Overdue'],
-        ['owing', 'Owing'], ['postponed', 'Postponed'], ['closed', 'Closed']
-    ];
+    const ITEM_STATUS = { waiting: 'Not started', making: 'Making', done: 'Done' };
+    const MEAS_UNITS = ['cm', 'm', 'in', 'ft'];
+    const MAT_UNITS = ['pc', 'm', 'ft', 'kg', 'litre', 'sheet', 'bag', 'set'];
 
     // ---------- small helpers ----------
     const esc = s => escapeHtml(s == null ? '' : String(s));
     const money = n => formatCurrency(n || 0);
     const genId = () => (typeof generateId === 'function' ? generateId() : Date.now() + '_' + Math.random().toString(36).slice(2, 8));
     const num = v => { const n = parseFloat(v); return isNaN(n) ? 0 : n; };
+    const fallbackId = () => Date.now() * 1000 + Math.floor(Math.random() * 1000);
 
     // Local (not UTC) calendar date - correct for Kenya after midnight
-    function localToday() {
-        const d = new Date();
-        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-    }
-    function parseDay(s) { return new Date(s + 'T00:00:00'); }
     function ymd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+    function localToday() { return ymd(new Date()); }
+    function parseDay(s) { return new Date(s + 'T00:00:00'); }
     function shiftDay(s, n) { const d = parseDay(s); d.setDate(d.getDate() + n); return ymd(d); }
-    function dateOf(iso) { try { return iso ? ymd(new Date(iso)) : ''; } catch (e) { return ''; } }
-    // An entry is "late" when its date is earlier than the day it was recorded
-    const isLate = e => !!(e && e.loggedOn && e.date < e.loggedOn);
     function daysBetween(a, b) { return Math.round((parseDay(b) - parseDay(a)) / 86400000); }
+    function dateOf(iso) { try { return iso ? ymd(new Date(iso)) : ''; } catch (e) { return ''; } }
     function shortDate(s) {
         try { return parseDay(s).toLocaleDateString('en-KE', { day: 'numeric', month: 'short' }); }
         catch (e) { return s; }
     }
-    function userId() {
-        return (typeof Auth !== 'undefined' && Auth.isLoggedIn()) ? Auth.getUserFilter() : 'dev_user';
-    }
-    function originDate() {
-        const v = AppState.currentVenture;
-        return v ? v.originDate : '1970-01-01';
-    }
-    function orders() {
-        if (!AppState.orders) AppState.orders = [];
-        return AppState.orders;
-    }
+    // An entry is "late" when its date is earlier than the day it was recorded
+    const isLate = e => !!(e && e.loggedOn && e.date < e.loggedOn);
+
+    function userId() { return (typeof Auth !== 'undefined' && Auth.isLoggedIn()) ? Auth.getUserFilter() : 'dev_user'; }
+    function originDate() { const v = AppState.currentVenture; return v ? v.originDate : '1970-01-01'; }
+    function orders() { if (!AppState.orders) AppState.orders = []; return AppState.orders; }
+    function allItems() { if (!AppState.orderItems) AppState.orderItems = []; return AppState.orderItems; }
     function getOrder(id) { return orders().find(o => o.id === id); }
+    function getItem(id) { return allItems().find(i => i.id === id); }
+    function itemsOf(o) {
+        return allItems().filter(i => i.orderId === o.id)
+            .sort((a, b) => (a.pos || 0) - (b.pos || 0) || (a.id < b.id ? -1 : 1));
+    }
     function toast(msg, type) { if (typeof showToast === 'function') showToast(msg, type || 'success'); }
 
     // ============================================
     // CORE: pure calculations (no DOM)
     // ============================================
     const Core = {
-        subtotal(o) { return (o.items || []).reduce((s, i) => s + num(i.qty) * num(i.unitPrice), 0); },
+        // ----- item level -----
+        line(i) { return num(i.qty) * num(i.unitPrice); },
+        itemProduced(i) { return (i.progress || []).reduce((s, p) => s + num(p.units), 0); },
+        itemPercent(i) { const q = num(i.qty); return q > 0 ? Math.min(100, Math.round(Core.itemProduced(i) / q * 100)) : 0; },
+        itemStatus(i) {
+            const made = Core.itemProduced(i), q = num(i.qty);
+            if (q > 0 && made >= q) return 'done';
+            return made > 0 ? 'making' : 'waiting';
+        },
+        // Aggregate production cost of one item, split by type
+        itemCosts(i) {
+            const by = { material: 0, labour: 0, transport: 0, other: 0, total: 0 };
+            (i.costs || []).forEach(c => {
+                const k = (c.category in by && c.category !== 'total') ? c.category : 'other';
+                by[k] += num(c.amount); by.total += num(c.amount);
+            });
+            return by;
+        },
+        unitCost(i) { const q = num(i.qty); return q > 0 ? Core.itemCosts(i).total / q : 0; },
+        firstProgressDate(i) { return (i.progress || []).reduce((m, p) => (!m || p.date < m ? p.date : m), ''); },
+        lastItemProgressDate(i) { return (i.progress || []).reduce((m, p) => (p.date > m ? p.date : m), ''); },
+
+        // ----- order level -----
+        items(o) { return itemsOf(o); },
+        subtotal(o) { return itemsOf(o).reduce((s, i) => s + Core.line(i), 0); },
         total(o) { return Math.max(0, Core.subtotal(o) - num(o.discount)); },
-        units(o) { return (o.items || []).reduce((s, i) => s + num(i.qty), 0); },
+        units(o) { return itemsOf(o).reduce((s, i) => s + num(i.qty), 0); },
+        produced(o) { return itemsOf(o).reduce((s, i) => s + Math.min(Core.itemProduced(i), num(i.qty)), 0); },
+        percent(o) { const u = Core.units(o); return u > 0 ? Math.min(100, Math.round(Core.produced(o) / u * 100)) : 0; },
+        allDone(o) { const it = itemsOf(o); return it.length > 0 && it.every(i => Core.itemStatus(i) === 'done'); },
         paid(o) { return (o.payments || []).reduce((s, p) => s + num(p.amount), 0); },
         refunded(o) { return o.refund ? num(o.refund.amount) : 0; },
         netPaid(o) { return Core.paid(o) - Core.refunded(o); },
@@ -80,17 +108,17 @@
             if (o.status === 'cancelled' || o.status === 'terminated') return 0;
             return Math.max(0, Core.total(o) - Core.netPaid(o));
         },
-        produced(o) { return (o.progress || []).reduce((s, p) => s + num(p.units), 0); },
-        percent(o) {
-            const u = Core.units(o);
-            return u > 0 ? Math.min(100, Math.round(Core.produced(o) / u * 100)) : 0;
-        },
+        // Order cost = every item's production cost + costs shared by the whole order
         costs(o) {
-            const by = { material: 0, labour: 0, transport: 0, other: 0, total: 0 };
+            const by = { material: 0, labour: 0, transport: 0, other: 0, total: 0, shared: 0, items: 0 };
             (o.costs || []).forEach(c => {
-                const k = (c.category in by && c.category !== 'total') ? c.category : 'other';
-                by[k] += num(c.amount);
-                by.total += num(c.amount);
+                const k = (c.category in by && !['total', 'shared', 'items'].includes(c.category)) ? c.category : 'other';
+                by[k] += num(c.amount); by.total += num(c.amount); by.shared += num(c.amount);
+            });
+            itemsOf(o).forEach(i => {
+                const ic = Core.itemCosts(i);
+                ['material', 'labour', 'transport', 'other'].forEach(k => { by[k] += ic[k]; });
+                by.total += ic.total; by.items += ic.total;
             });
             return by;
         },
@@ -99,9 +127,7 @@
         isOpen(o) { return o.status === 'active' || o.status === 'postponed'; },
         isOverdue(o, t) { return o.status === 'active' && !!o.dueDate && o.dueDate < t; },
         isClosed(o) { return o.status === 'cancelled' || o.status === 'terminated' || Core.isComplete(o); },
-        lastProgressDate(o) {
-            return (o.progress || []).reduce((m, p) => (p.date > m ? p.date : m), '');
-        }
+        lastProgressDate(o) { return itemsOf(o).reduce((m, i) => { const d = Core.lastItemProgressDate(i); return d > m ? d : m; }, ''); }
     };
 
     function stateOf(o, t) {
@@ -111,10 +137,16 @@
         return { label: STATUS_LABEL[o.status] || o.status, cls: o.status };
     }
     function itemsSummary(o) {
-        const it = o.items || [];
+        const it = itemsOf(o);
         if (!it.length) return '—';
         const s = it[0].qty + ' × ' + it[0].name;
         return it.length > 1 ? s + ' +' + (it.length - 1) + ' more' : s;
+    }
+    function measurementsText(i) {
+        const m = i.measurements || {};
+        const dims = [m.l, m.w, m.h].filter(v => num(v) > 0).map(num);
+        const s = dims.length ? dims.join(' × ') + ' ' + (m.unit || 'cm') : '';
+        return [s, m.note].filter(Boolean).join(' · ');
     }
 
     // ============================================
@@ -124,18 +156,69 @@
         try { await window.db.put('orders', o); }
         catch (e) { console.warn('DB put (orders) failed, memory only:', e); }
     }
+    async function saveItem(it) {
+        try { await window.db.put('orderItems', it); }
+        catch (e) { console.warn('DB put (orderItems) failed, memory only:', e); }
+    }
+    async function addItemRec(it) {
+        try { it.id = await window.db.add('orderItems', it); }
+        catch (e) { console.warn('DB add (orderItems) failed, memory only:', e); it.id = fallbackId(); }
+        allItems().push(it);
+        return it;
+    }
+    async function removeItemRec(it) {
+        try { await window.db.delete('orderItems', it.id); } catch (e) { console.warn('DB delete (orderItems) failed:', e); }
+        AppState.orderItems = allItems().filter(x => x.id !== it.id);
+    }
     function nextOrderNo() {
         let max = 0;
-        orders().forEach(o => {
-            const m = /(\d+)$/.exec(o.orderNo || '');
-            if (m) max = Math.max(max, parseInt(m[1], 10));
-        });
+        orders().forEach(o => { const m = /(\d+)$/.exec(o.orderNo || ''); if (m) max = Math.max(max, parseInt(m[1], 10)); });
         return 'ORD-' + String(max + 1).padStart(3, '0');
+    }
+    function makeItem(o, d, pos) {
+        return {
+            orderId: o.id, ventureId: o.ventureId, userId: o.userId, pos: pos, addedDate: d.addedDate || o.orderDate,
+            name: d.name, description: d.description || '', qty: d.qty, unitPrice: d.unitPrice,
+            measurements: d.measurements || {}, plannedStart: d.plannedStart || '', plannedEnd: d.plannedEnd || '',
+            costs: [], progress: [], createdAt: new Date().toISOString()
+        };
+    }
+
+    // ============================================
+    // MIGRATION: v1 orders kept items inside the order
+    // ============================================
+    let migrating = false;
+    async function migrateLegacy() {
+        if (migrating) return false;
+        const legacy = orders().filter(o => Array.isArray(o.items));
+        if (!legacy.length) return false;
+        migrating = true;
+        try {
+            for (const o of legacy) {
+                const lines = o.items;
+                const created = [];
+                for (const li of lines) {
+                    created.push(await addItemRec(makeItem(o, {
+                        name: li.name, description: li.spec || '', qty: num(li.qty), unitPrice: num(li.unitPrice)
+                    }, created.length)));
+                }
+                const first = created[0];
+                const toCost = c => ({ id: c.id, date: c.date, category: c.category || 'other', name: c.name || c.item || '', qty: 1, unit: 'pc', unitCost: num(c.amount), amount: num(c.amount), supplier: c.supplier || '', loggedOn: c.loggedOn });
+                if (first) {
+                    first.progress = (o.progress || []).map(p => Object.assign({}, p));   // multi-item orders: logs go to the first item
+                    if (created.length === 1) { first.costs = (o.costs || []).map(toCost); o.costs = []; }   // single item: costs belong to it
+                    await saveItem(first);
+                }
+                o.costs = (o.costs || []).map(toCost);   // shared costs on multi-item orders
+                delete o.items; delete o.progress;
+                await saveOrder(o);
+            }
+            return true;
+        } finally { migrating = false; }
     }
 
     // ============================================
     // TIMELINE SYNC
-    // Builds the linked events an order should have, then reconciles.
     // ============================================
     function payLabels(o) {
         const total = Core.total(o);
@@ -166,41 +249,30 @@
                     ' (' + (METHOD_LABEL[p.method] || 'Cash') + (p.ref ? ' ' + p.ref : '') + ')'
             };
         });
-        (o.costs || []).forEach(c => {
-            m['cost:' + c.id] = {
-                date: c.date, type: 'friction', category: 'expense', amount: num(c.amount),
-                description: '🪵 ' + no + ' ' + (COST_LABEL[c.category] || 'Cost').toLowerCase() + ': ' + c.item + (c.supplier ? ' (' + c.supplier + ')' : '')
+        const costRows = [];
+        (o.costs || []).forEach(c => costRows.push({ c: c, item: null }));
+        itemsOf(o).forEach(i => (i.costs || []).forEach(c => costRows.push({ c: c, item: i })));
+        costRows.forEach(x => {
+            m['cost:' + x.c.id] = {
+                date: x.c.date, type: 'friction', category: 'expense', amount: num(x.c.amount),
+                description: '🪵 ' + no + ' ' + (COST_LABEL[x.c.category] || 'Cost').toLowerCase() + (x.item ? ' (' + x.item.name + ')' : '') +
+                    ': ' + (x.c.name || x.c.item || '') + (x.c.supplier ? ' — ' + x.c.supplier : '')
             };
         });
         if (o.readyDate && Core.stageIndex(o.stage) >= Core.stageIndex('ready')) {
-            m.ready = {
-                date: o.readyDate, type: 'support', category: 'production_completion', amount: 0,
-                description: '✅ ' + no + ' ready: ' + itemsSummary(o)
-            };
+            m.ready = { date: o.readyDate, type: 'support', category: 'production_completion', amount: 0, description: '✅ ' + no + ' ready: ' + itemsSummary(o) };
         }
         if (o.delivered) {
-            m.deliver = {
-                date: o.delivered.date, type: 'support', category: 'sale', amount: 0,
-                description: '🚚 ' + no + ' delivered to ' + cl + ' — order value ' + money(Core.total(o))
-            };
+            m.deliver = { date: o.delivered.date, type: 'support', category: 'sale', amount: 0, description: '🚚 ' + no + ' delivered to ' + cl + ' — order value ' + money(Core.total(o)) };
         }
         if (o.closed) {
-            m.close = {
-                date: o.closed.date, type: 'friction', category: 'order_cancelled', amount: 0,
-                description: '❌ ' + no + (o.status === 'terminated' ? ' terminated' : ' cancelled') + ' (' + cl + '): ' + o.closed.reason
-            };
+            m.close = { date: o.closed.date, type: 'friction', category: 'order_cancelled', amount: 0, description: '❌ ' + no + (o.status === 'terminated' ? ' terminated' : ' cancelled') + ' (' + cl + '): ' + o.closed.reason };
         }
         if (o.refund) {
-            m.refund = {
-                date: o.refund.date, type: 'friction', category: 'order_refund', amount: num(o.refund.amount),
-                description: '↩️ ' + no + ' refund to ' + cl
-            };
+            m.refund = { date: o.refund.date, type: 'friction', category: 'order_refund', amount: num(o.refund.amount), description: '↩️ ' + no + ' refund to ' + cl };
         }
         if (o.status === 'postponed' && o.postponed) {
-            m.postpone = {
-                date: o.postponed.date, type: 'friction', category: 'delay', amount: 0,
-                description: '⏸ ' + no + ' postponed until ' + o.postponed.resumeDate + ': ' + o.postponed.reason
-            };
+            m.postpone = { date: o.postponed.date, type: 'friction', category: 'delay', amount: 0, description: '⏸ ' + no + ' postponed until ' + o.postponed.resumeDate + ': ' + o.postponed.reason };
         }
         return m;
     }
@@ -215,13 +287,10 @@
         const specs = eventSpecs(o);
         const prefix = 'order:' + o.id + ':';
         const today = localToday();
-
-        // 1. remove linked events that no longer apply
         for (const ev of AppState.events.filter(e => e.orderId === o.id)) {
             const key = ev.sourceKey ? ev.sourceKey.slice(prefix.length) : null;
             if (!key || !(key in specs)) await removeEvent(ev);
         }
-        // 2. create / update the rest
         for (const key of Object.keys(specs)) {
             const s = specs[key];
             const rec = {
@@ -231,18 +300,131 @@
             };
             const ev = AppState.events.find(e => e.sourceKey === rec.sourceKey);
             if (ev) {
-                const changed = ['date', 'type', 'category', 'amount', 'description'].some(k => ev[k] !== rec[k]);
-                if (changed) {
+                if (['date', 'type', 'category', 'amount', 'description'].some(k => ev[k] !== rec[k])) {
                     Object.assign(ev, rec);
                     try { await window.db.put('events', ev); } catch (e) { console.warn('DB put (event) failed:', e); }
                 }
             } else {
                 try { rec.id = await window.db.add('events', rec); }
-                catch (e) { console.warn('DB add (event) failed, memory only:', e); rec.id = Date.now() * 1000 + Math.floor(Math.random() * 1000); }
+                catch (e) { console.warn('DB add (event) failed, memory only:', e); rec.id = fallbackId(); }
                 AppState.events.push(rec);
             }
         }
         AppState.events.sort((a, b) => new Date(a.date) - new Date(b.date));
+    }
+
+    // ============================================
+    // ORDER TIMELINE (the books)
+    // One row per event. Each order starts OPEN and ends CLOSED
+    // (completed, cancelled or terminated).
+    //   Client account     = what the client has paid so far (rises to the full order value)
+    //   Contractor account = what the client still owes the workshop
+    //                        (starts at the order value, falls with every payment)
+    //   Production cost    = running total of what the workshop has spent on the order
+    // ============================================
+    const round2 = n => Math.round(n * 100) / 100;
+
+    function ledger(o) {
+        const items = itemsOf(o), labels = payLabels(o), rows = [];
+        const names = items.map(i => i.name);
+        const namesTxt = names.length ? names[0] + (names.length > 1 ? ' +' + (names.length - 1) + ' more' : '') : '—';
+        const add = r => rows.push(Object.assign({
+            orderId: o.id, orderNo: o.orderNo, client: o.clientName, amount: null, kind: 'info', details: '',
+            itemName: namesTxt, itemId: null, qty: Core.units(o), each: null, late: false, seq: 0
+        }, r));
+        const sd = d => (d < o.orderDate ? o.orderDate : d);
+        const opening = items.filter(i => (i.addedDate || o.orderDate) <= o.orderDate);
+        const openTotal = Math.max(0, opening.reduce((s, i) => s + Core.line(i), 0) - num(o.discount));
+
+        opening.forEach((i, k) => add({
+            date: o.orderDate, w: 0, seq: k, type: 'open', label: 'Order opened', itemName: i.name, itemId: i.id,
+            qty: num(i.qty), each: num(i.unitPrice), amount: Core.line(i), kind: 'value',
+            details: (k === 0 && num(o.discount) > 0 ? 'Discount −' + money(o.discount) + ' applied. ' : '') + (i.description || '')
+        }));
+        if (!opening.length) add({ date: o.orderDate, w: 0, seq: 0, type: 'open', label: 'Order opened', kind: 'value', amount: 0 });
+        items.filter(i => (i.addedDate || o.orderDate) > o.orderDate).forEach((i, k) => add({
+            date: i.addedDate, w: 1, seq: k, type: 'item', label: 'Item added', itemName: i.name, itemId: i.id,
+            qty: num(i.qty), each: num(i.unitPrice), amount: Core.line(i), kind: 'value', details: i.description || ''
+        }));
+        (o.payments || []).forEach((p, k) => add({
+            date: p.date, w: 2, seq: k, type: 'payment', label: labels[p.id] + ' received', kind: 'in', amount: num(p.amount),
+            details: [METHOD_LABEL[p.method] || 'Cash', p.ref, p.note].filter(Boolean).join(' · '), late: isLate(p)
+        }));
+        const costRow = (c, item, k) => add({
+            date: c.date, w: 3, seq: k, type: 'cost', kind: 'out', amount: num(c.amount), late: isLate(c),
+            label: ({ material: 'Material bought', labour: 'Labour', transport: 'Transport' })[c.category] || 'Other cost',
+            itemName: item ? item.name : 'Whole order', itemId: item ? item.id : null,
+            qty: item ? num(item.qty) : null, each: item ? num(item.unitPrice) : null,
+            details: [c.name || c.item, (c.category === 'material' && c.qty != null ? c.qty + ' ' + (c.unit || '') + ' @ ' + money(c.unitCost) : ''), c.supplier].filter(Boolean).join(' · ')
+        });
+        (o.costs || []).forEach((c, k) => costRow(c, null, k));
+        items.forEach((i, ii) => (i.costs || []).forEach((c, k) => costRow(c, i, 1000 + ii * 1000 + k)));
+        items.forEach((i, ii) => (i.progress || []).forEach((p, k) => add({
+            date: p.date, w: 4, seq: ii * 1000 + k, type: 'progress', label: 'Progress', itemName: i.name, itemId: i.id,
+            qty: num(i.qty), each: num(i.unitPrice), late: isLate(p), _p: p, _qty: num(i.qty)
+        })));
+        if (o.readyDate && Core.stageIndex(o.stage) >= Core.stageIndex('ready')) add({ date: o.readyDate, w: 5, type: 'ready', label: 'Ready for delivery', details: itemsSummary(o) });
+        (o.statusHistory || []).forEach((h, idx) => {
+            const w = 6 + idx * 0.01;
+            if (h.status === 'cancelled' || h.status === 'terminated') {
+                add({ date: h.date, w: w, type: 'close', label: (h.status === 'terminated' ? 'Terminated' : 'Cancelled') + ': balance written off', details: h.text, _close: h.status });
+                if (o.refund && o.closed && o.status === h.status && h.date === o.closed.date) {
+                    add({ date: o.refund.date, w: w + 0.005, type: 'refund', label: 'Refund to client', kind: 'out', amount: num(o.refund.amount) });
+                }
+            } else {
+                add({ date: h.date, w: w, type: 'status', details: h.text, _st: h.status, _text: h.text,
+                    label: h.status === 'delivered' ? 'Delivered' : h.status === 'postponed' ? 'Postponed' : String(h.text || 'Update').split(':')[0] });
+            }
+        });
+        if (Core.isComplete(o) && o.completedDate) add({ date: o.completedDate, w: 10, type: 'complete', label: 'Order completed: accounts balanced' });
+
+        rows.forEach(r => { r.sortDate = sd(r.date); });
+        rows.sort((a, b) => a.sortDate < b.sortDate ? -1 : a.sortDate > b.sortDate ? 1 : (a.w - b.w) || (a.seq - b.seq));
+
+        let value = 0, paid = 0, cost = 0, closedOut = false, openSet = false, status = 'Open';
+        const made = {};
+        rows.forEach(r => {
+            if (r.type === 'open') { if (!openSet) { value = openTotal; openSet = true; } }
+            else if (r.type === 'item') value += r.amount;
+            else if (r.type === 'payment') paid += r.amount;
+            else if (r.type === 'cost') cost += r.amount;
+            else if (r.type === 'refund') paid -= r.amount;
+            else if (r.type === 'progress') {
+                const u = num(r._p.units);
+                made[r.itemId] = (made[r.itemId] || 0) + u;
+                r.details = (u ? '+' + u + ' made' : 'No units') + (u ? ' · ' + made[r.itemId] + ' of ' + r._qty + ' (' + Math.min(100, Math.round(made[r.itemId] / (r._qty || 1) * 100)) + '%)' : '') +
+                    (num(r._p.hours) ? ' · ' + r._p.hours + 'h' : '') + (r._p.note ? ' · ' + r._p.note : '');
+            }
+            else if (r.type === 'close') {
+                r.amount = Math.max(0, round2(value - paid)); r.kind = 'value'; closedOut = true;
+                status = 'Closed · ' + (r._close === 'terminated' ? 'Terminated' : 'Cancelled');
+            }
+            else if (r.type === 'status') {
+                if (r._st === 'delivered') status = 'Delivered';
+                else if (r._st === 'postponed') status = 'Postponed';
+                else { status = 'Open'; if (r._text === 'Reopened') closedOut = false; }
+            }
+            else if (r.type === 'complete') { status = 'Closed · Completed'; r.details = 'Client paid ' + money(paid) + ' of ' + money(value) + '. Nothing is owed.'; }
+            r.clientAcct = round2(paid);
+            r.contractorAcct = closedOut ? 0 : round2(value - paid);
+            r.costToDate = round2(cost);
+            r.status = status;
+        });
+        return rows;
+    }
+
+    // All orders' events in one book, oldest first
+    function ledgerAll(list) {
+        let all = [];
+        (list || orders()).forEach(o => { all = all.concat(ledger(o)); });
+        return all.sort((a, b) => a.sortDate < b.sortDate ? -1 : a.sortDate > b.sortDate ? 1 :
+            (a.orderNo < b.orderNo ? -1 : a.orderNo > b.orderNo ? 1 : (a.w - b.w) || (a.seq - b.seq)));
+    }
+    function ledgerAmount(r) {
+        if (r.amount == null) return { t: '—', c: '' };
+        if (r.kind === 'in') return { t: '+ ' + money(r.amount), c: 'support' };
+        if (r.kind === 'out') return { t: '− ' + money(r.amount), c: 'friction' };
+        return { t: money(r.amount), c: '' };
     }
 
     // ============================================
@@ -255,6 +437,10 @@
         o.stage = key;
         (o.stageHistory = o.stageHistory || []).push({ stage: key, date: date, auto: true });
         if (key === 'ready') o.readyDate = date;
+    }
+    function advanceFromProgress(o, date) {
+        if (Core.allDone(o)) advanceTo(o, 'ready', date);
+        else if (Core.produced(o) > 0) advanceTo(o, 'production', date);
     }
 
     // Complete = delivered AND paid in full. Returns true if it just became complete.
@@ -269,13 +455,14 @@
         o.completedDate = null;
         return false;
     }
-
     function stampStatus(o, date, text, status) {
         (o.statusHistory = o.statusHistory || []).push({ date: date, status: status || o.status, text: text });
     }
 
+    // Save everything that changed, sync the timeline, refresh the screens
     async function commit(o, opts) {
         opts = opts || {};
+        for (const it of (opts.items || [])) await saveItem(it);
         const justDone = updateCompletion(o);
         await syncAll(o);
         await saveOrder(o);
@@ -285,11 +472,15 @@
     }
 
     // ============================================
-    // ENGINE (dashboard card + advisor rules)
+    // ENGINE (dashboard card, advisor rules, shared API)
     // ============================================
     const OrdersEngine = {
-        Core: Core, STAGES: STAGES, eventSpecs: eventSpecs, syncAll: syncAll, localToday: localToday,
+        Core: Core, STAGES: STAGES, STATUS_LABEL: STATUS_LABEL, ITEM_STATUS: ITEM_STATUS,
+        eventSpecs: eventSpecs, syncAll: syncAll, localToday: localToday, payLabels: payLabels,
+        orders: orders, itemsOf: itemsOf, stateOf: stateOf, itemsSummary: itemsSummary, measurementsText: measurementsText,
         total: Core.total,
+        util: { esc: esc, money: money, num: num, ymd: ymd, shiftDay: shiftDay, daysBetween: daysBetween, shortDate: shortDate, parseDay: parseDay, localToday: localToday, toast: toast },
+        migrateLegacy: migrateLegacy, ledger: ledger, ledgerAll: ledgerAll, ledgerAmount: ledgerAmount,
 
         getSummary() {
             const t = localToday(), list = orders();
@@ -310,6 +501,7 @@
 
         renderDashboardCard() {
             const s = this.getSummary();
+            const row = (l, v, c) => '<div class="signal-row"><span class="signal-label">' + l + '</span><span class="signal-value ' + c + '">' + v + '</span></div>';
             return '<div class="dashboard-section"><h3>🧾 Orders</h3>' +
                 row('Active orders', s.active + ' (' + money(s.activeValue) + ')', 'support') +
                 row('Being made', s.inProduction, '') +
@@ -318,9 +510,6 @@
                 row('Balances on open orders', money(s.openBalance), '') +
                 row('Delivered, still to collect', money(s.toCollect), s.toCollect ? 'friction' : 'support') +
                 row('Completed', s.complete, 'support') + '</div>';
-            function row(l, v, c) {
-                return '<div class="signal-row"><span class="signal-label">' + l + '</span><span class="signal-value ' + c + '">' + v + '</span></div>';
-            }
         },
 
         // Advice in the same shape Advisor.getRecommendations() uses
@@ -386,9 +575,9 @@
     };
 
     // ============================================
-    // UI STATE
+    // UI STATE + MODAL PLUMBING
     // ============================================
-    const ui = { filter: 'all', query: '', detailId: null, formEditId: null, entry: null, action: null, ready: false };
+    const ui = { detailId: null, itemId: null, formEditId: null, entry: null, action: null, ready: false, migrated: false };
 
     function isVisible(id) { const el = document.getElementById(id); return !!(el && el.classList.contains('visible')); }
     function openModal(id) { const el = document.getElementById(id); if (el) el.classList.add('visible'); }
@@ -400,7 +589,7 @@
         if (document.getElementById('o-modals')) return;
         const wrap = document.createElement('div');
         wrap.id = 'o-modals';
-        wrap.innerHTML = ['order-form-modal', 'order-detail-modal', 'order-entry-modal', 'order-action-modal']
+        wrap.innerHTML = ['order-detail-modal', 'order-form-modal', 'order-item-modal', 'order-entry-modal', 'order-action-modal']
             .map(id => '<div id="' + id + '" class="modal o-modal"><div class="modal-overlay" data-oclose></div><div class="modal-content"></div></div>').join('');
         document.body.appendChild(wrap);
     }
@@ -414,54 +603,7 @@
         const tl = document.getElementById('view-timeline');
         if (tl && tl.classList.contains('active') && typeof renderTimeline === 'function') renderTimeline();
         if (ui.detailId != null && isVisible('order-detail-modal')) renderDetail();
-    }
-
-    // ============================================
-    // ORDERS LIST
-    // ============================================
-    function matchesFilter(o, t) {
-        switch (ui.filter) {
-            case 'active': return o.status === 'active';
-            case 'overdue': return Core.isOverdue(o, t);
-            case 'owing': return o.status === 'delivered' && Core.outstanding(o) > 0;
-            case 'postponed': return o.status === 'postponed';
-            case 'closed': return Core.isClosed(o);
-            default: return true;
-        }
-    }
-
-    function sortOrders(list) {
-        return list.slice().sort((a, b) => {
-            const ao = Core.isOpen(a) ? 0 : 1, bo = Core.isOpen(b) ? 0 : 1;
-            if (ao !== bo) return ao - bo;
-            if (ao === 0) return (a.dueDate || '9999') < (b.dueDate || '9999') ? -1 : 1;
-            return (b.orderDate || '') < (a.orderDate || '') ? -1 : 1;
-        });
-    }
-
-    function cardHTML(o, t) {
-        const st = stateOf(o, t), si = Core.stageIndex(o.stage);
-        const total = Core.total(o), net = Core.netPaid(o), out = Core.outstanding(o);
-        const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(net / total * 100))) : 0;
-        const fin = o.stage === 'delivered';
-        const steps = STAGES.map((s, i) => '<i class="' + (i < si || fin ? 'done' : i === si ? 'cur' : '') + '" title="' + s.label + '"></i>').join('');
-        let due = '';
-        if (o.dueDate && Core.isOpen(o)) {
-            const left = daysBetween(t, o.dueDate);
-            due = left < 0 ? '<span class="late">' + Math.abs(left) + 'd overdue</span>' : 'Due ' + shortDate(o.dueDate);
-        }
-        const moneyLine = (o.status === 'cancelled' || o.status === 'terminated')
-            ? '<span>Value ' + money(total) + '</span><span>Kept ' + money(net) + '</span>'
-            : '<span>Value ' + money(total) + '</span><span>Paid ' + money(net) + '</span><span class="' + (out > 0 ? 'owed' : 'ok') + '">' + (out > 0 ? 'Owes ' + money(out) : 'Paid in full') + '</span>';
-        return '<div class="order-card st-' + st.cls + (o.lateEntry ? ' is-late' : '') + '" data-oact="open" data-id="' + o.id + '">' +
-            '<div class="oc-top"><div><span class="oc-no">' + esc(o.orderNo) + '</span>' + (o.lateEntry ? ' <span class="o-late-tag">📝 Late entry</span>' : '') + '<div class="oc-client">' + esc(o.clientName) + '</div></div>' +
-            '<span class="o-badge ' + st.cls + '">' + st.label + '</span></div>' +
-            '<div class="oc-items">' + esc(itemsSummary(o)) + '</div>' +
-            '<div class="o-steps">' + steps + '</div>' +
-            '<div class="oc-money">' + moneyLine + '</div>' +
-            '<div class="o-bar"><i style="width:' + pct + '%"></i></div>' +
-            '<div class="oc-foot"><span>' + STAGES[si].icon + ' ' + STAGES[si].label + (o.stage === 'production' ? ' · ' + Core.percent(o) + '%' : '') + '</span><span>' + due + '</span></div>' +
-            '</div>';
+        if (ui.itemId != null && isVisible('order-item-modal')) renderItemModal();
     }
 
     function renderOrders() {
@@ -469,44 +611,11 @@
         if (!container) return;
         mount();
         installHandlers();
-
-        if (!AppState.currentVenture) {
-            container.innerHTML = '<div class="empty-state"><span class="empty-icon">🏢</span><p>Create a venture first.</p></div>';
-            return;
+        if (!ui.migrated) {
+            ui.migrated = true;
+            migrateLegacy().then(changed => { if (changed) refresh(); }).catch(e => console.warn('Order migration failed:', e));
         }
-        const t = localToday(), list = orders(), s = OrdersEngine.getSummary();
-        const q = ui.query.trim().toLowerCase();
-        const shown = sortOrders(list.filter(o => matchesFilter(o, t) &&
-            (!q || (o.clientName + ' ' + o.orderNo + ' ' + itemsSummary(o)).toLowerCase().includes(q))));
-
-        const chips = FILTERS.map(f => {
-            const n = list.filter(o => { const keep = ui.filter; ui.filter = f[0]; const r = matchesFilter(o, t); ui.filter = keep; return r; }).length;
-            return '<button type="button" class="o-chip ' + (ui.filter === f[0] ? 'on' : '') + '" data-oact="filter" data-f="' + f[0] + '">' + f[1] + ' <b>' + n + '</b></button>';
-        }).join('');
-
-        let html = '<div class="o-addrow"><button type="button" class="add-btn" data-oact="new">＋ New Order</button>' +
-            '<button type="button" class="add-btn secondary" data-oact="new-late">📝 Late Entry</button></div>' +
-            '<div class="o-summary">' +
-            '<div><b>' + s.active + '</b><span>Active</span></div>' +
-            '<div class="' + (s.overdue ? 'bad' : '') + '"><b>' + s.overdue + '</b><span>Overdue</span></div>' +
-            '<div class="' + (s.toCollect ? 'bad' : '') + '"><b>' + money(s.toCollect) + '</b><span>To collect</span></div></div>';
-
-        if (list.length) {
-            html += '<input type="search" id="o-search" class="o-search" placeholder="Search client, order no. or item" value="' + esc(ui.query) + '">' +
-                '<div class="o-chips">' + chips + '</div>';
-        }
-        if (!shown.length) {
-            html += list.length
-                ? '<div class="empty-state"><p>No orders match this filter.</p></div>'
-                : '<div class="empty-state"><span class="empty-icon">🧾</span><p>No orders yet.</p><p style="font-size:12px;">Register your first client order to track it from deposit to delivery.</p></div>';
-        } else {
-            html += shown.map(o => cardHTML(o, t)).join('');
-        }
-        if (list.length) html += '<button type="button" class="o-btn" data-oact="export" style="margin-top:8px;">📊 Export orders (CSV)</button>';
-
-        const keepFocus = document.activeElement && document.activeElement.id === 'o-search';
-        container.innerHTML = html;
-        if (keepFocus) { const el = document.getElementById('o-search'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
+        if (window.OrdersViews) window.OrdersViews.render();
     }
 
     // ============================================
@@ -514,10 +623,7 @@
     // ============================================
     function secPipeline(o) {
         const si = Core.stageIndex(o.stage);
-        const stamp = key => {
-            const h = (o.stageHistory || []).filter(x => x.stage === key && !x.back).pop();
-            return h ? shortDate(h.date) : '';
-        };
+        const stamp = key => { const h = (o.stageHistory || []).filter(x => x.stage === key && !x.back).pop(); return h ? shortDate(h.date) : ''; };
         return '<div class="o-pipe">' + STAGES.map((s, i) => {
             const can = o.status === 'active' && s.key !== 'delivered';
             return '<button type="button" class="o-pipe-step ' + (i < si || o.stage === 'delivered' ? 'done' : i === si ? 'cur' : '') + '" ' +
@@ -533,7 +639,7 @@
         if (o.status === 'active') {
             const k = o.stage;
             if (k === 'registered') main = b('pay', '＋ Record deposit', 'primary');
-            else if (k === 'deposit') main = b('cost', '＋ Log materials', 'primary');
+            else if (k === 'deposit') main = b('mat', '＋ Log materials', 'primary');
             else if (k === 'materials') main = b('prog', '＋ Log progress', 'primary');
             else if (k === 'production') main = b('prog', '＋ Log progress', 'primary') + b('ready', 'Mark ready');
             else if (k === 'ready') main = b('deliver', '🚚 Deliver', 'primary');
@@ -561,84 +667,64 @@
         h += r('Received', money(Core.paid(o)), 'support');
         if (Core.refunded(o) > 0) h += r('Refunded', '− ' + money(Core.refunded(o)), 'friction');
         h += closedOut ? r('Kept by you', money(net), net > 0 ? 'support' : '') : r('Balance', out > 0 ? money(out) : 'Paid in full', out > 0 ? 'friction' : 'support');
-        h += r('Costs so far', money(c.total), c.total ? 'friction' : '', c.total ? 'materials ' + money(c.material) + ' · labour ' + money(c.labour) : '');
+        h += r('Production cost', money(c.total), c.total ? 'friction' : '',
+            c.total ? 'items ' + money(c.items) + (c.shared ? ' · shared ' + money(c.shared) : '') : '');
         h += r(closedOut ? 'Result' : 'Expected profit', money(profit), profit >= 0 ? 'support' : 'friction',
             !closedOut && total > 0 ? Math.round(profit / total * 100) + '% margin' : '');
         return h + '</div>';
     }
 
-    function secItems(o) {
-        const rows = (o.items || []).map(i =>
-            '<div class="o-row"><div class="o-row-main"><b>' + esc(i.qty) + ' × ' + esc(i.name) + '</b>' +
-            (i.spec ? '<small>' + esc(i.spec) + '</small>' : '') + '</div>' +
-            '<div class="o-row-amt">' + money(num(i.qty) * num(i.unitPrice)) + '<small>@ ' + money(i.unitPrice) + '</small></div></div>').join('');
-        return '<div class="o-sec"><h4>Items <button type="button" class="o-link" data-oact="edit">Edit</button></h4>' + rows + '</div>';
+    function itemCardHTML(i) {
+        const st = Core.itemStatus(i), c = Core.itemCosts(i), pct = Core.itemPercent(i);
+        const meas = measurementsText(i);
+        return '<div class="o-item" data-oact="open-item" data-iid="' + i.id + '">' +
+            '<div class="oi-head"><b>' + esc(i.qty) + ' × ' + esc(i.name) + '</b><span class="o-ist ' + st + '">' + ITEM_STATUS[st] + (st === 'making' ? ' ' + pct + '%' : '') + '</span></div>' +
+            '<div class="oi-sub">' + (meas ? esc(meas) + ' · ' : '') + '@ ' + money(i.unitPrice) + ' = ' + money(Core.line(i)) + '</div>' +
+            '<div class="o-bar"><i style="width:' + pct + '%"></i></div>' +
+            '<div class="oi-sub">Production cost ' + money(c.total) + (c.total ? ' (' + money(Core.unitCost(i)) + ' per unit)' : '') + '</div></div>';
     }
 
-    function entryRow(kind, eid, main, sub, amt, late) {
+    function secItems(o) {
+        const its = itemsOf(o), pct = Core.percent(o);
+        let h = '<div class="o-sec"><h4>Order items' + (Core.isOpen(o) ? '<button type="button" class="o-link" data-oact="add-item">＋ Add item</button>' : '') + '</h4>';
+        h += '<div class="o-prog-head"><b>' + pct + '%</b><span>' + Core.produced(o) + ' of ' + Core.units(o) + ' units made · ' + its.length + ' item' + (its.length === 1 ? '' : 's') + '</span></div>';
+        h += '<div class="o-bar big"><i style="width:' + pct + '%"></i></div>';
+        h += its.map(itemCardHTML).join('');
+        return h + '<p class="o-legend">Tap an item for its materials, measurements, daily progress and cost.</p></div>';
+    }
+
+    function entryRow(kind, eid, main, sub, amt, late, iid) {
         return '<div class="o-row"><div class="o-row-main"><b>' + main + '</b><small>' + (late ? '<span class="o-late-tag">📝 Late</span> ' : '') + sub + '</small></div>' +
             '<div class="o-row-amt">' + (amt || '') + '</div>' +
-            '<div class="o-row-btns"><button type="button" class="edit-btn-sm" data-oact="e-edit" data-kind="' + kind + '" data-eid="' + eid + '" aria-label="Edit">✎</button>' +
-            '<button type="button" class="delete-btn" data-oact="e-del" data-kind="' + kind + '" data-eid="' + eid + '" aria-label="Delete">✕</button></div></div>';
+            '<div class="o-row-btns"><button type="button" class="edit-btn-sm" data-oact="e-edit" data-kind="' + kind + '" data-eid="' + eid + '"' + (iid != null ? ' data-iid="' + iid + '"' : '') + ' aria-label="Edit">✎</button>' +
+            '<button type="button" class="delete-btn" data-oact="e-del" data-kind="' + kind + '" data-eid="' + eid + '"' + (iid != null ? ' data-iid="' + iid + '"' : '') + ' aria-label="Delete">✕</button></div></div>';
     }
 
     function secPayments(o) {
         const labels = payLabels(o);
         const list = (o.payments || []).slice().sort((a, b) => a.date < b.date ? -1 : 1);
-        let h = '<div class="o-sec"><h4>Payments <button type="button" class="o-link" data-oact="pay">＋ Add</button></h4>';
+        let h = '<div class="o-sec"><h4>Payments from client <button type="button" class="o-link" data-oact="pay">＋ Add</button></h4>';
         h += list.length ? list.map(p => entryRow('payment', p.id,
             labels[p.id] + ' · ' + shortDate(p.date),
             esc((METHOD_LABEL[p.method] || 'Cash') + (p.ref ? ' · ' + p.ref : '') + (p.note ? ' · ' + p.note : '')),
             '<span class="support">' + money(p.amount) + '</span>', isLate(p))).join('') : '<p class="o-none">No payment received yet.</p>';
-        if (o.refund) {
-            h += '<div class="o-row"><div class="o-row-main"><b>Refund · ' + shortDate(o.refund.date) + '</b></div><div class="o-row-amt"><span class="friction">− ' + money(o.refund.amount) + '</span></div></div>';
-        }
+        if (o.refund) h += '<div class="o-row"><div class="o-row-main"><b>Refund · ' + shortDate(o.refund.date) + '</b></div><div class="o-row-amt"><span class="friction">− ' + money(o.refund.amount) + '</span></div></div>';
         return h + '</div>';
     }
 
-    function secCosts(o) {
+    function secShared(o) {
         const list = (o.costs || []).slice().sort((a, b) => a.date < b.date ? -1 : 1);
-        let h = '<div class="o-sec"><h4>Materials &amp; costs <button type="button" class="o-link" data-oact="cost">＋ Add</button></h4>';
+        let h = '<div class="o-sec"><h4>Shared costs <button type="button" class="o-link" data-oact="cost">＋ Add</button></h4>';
         h += list.length ? list.map(c => entryRow('cost', c.id,
-            esc(c.item), shortDate(c.date) + ' · ' + (COST_LABEL[c.category] || 'Other') + (c.supplier ? ' · ' + esc(c.supplier) : ''),
-            '<span class="friction">' + money(c.amount) + '</span>', isLate(c))).join('') : '<p class="o-none">No costs logged yet.</p>';
-        return h + '</div>';
-    }
-
-    function secProgress(o) {
-        const t = localToday(), units = Core.units(o), made = Core.produced(o), pct = Core.percent(o);
-        const log = (o.progress || []).slice().sort((a, b) => a.date < b.date ? 1 : -1);
-        const byDay = {};
-        (o.progress || []).forEach(p => { byDay[p.date] = (byDay[p.date] || 0) + num(p.units); });
-        const first = (o.progress || []).reduce((m, p) => (!m || p.date < m ? p.date : m), '');
-        let h = '<div class="o-sec"><h4>Making it <button type="button" class="o-link" data-oact="prog">＋ Log day</button></h4>';
-        h += '<div class="o-prog-head"><b>' + pct + '%</b><span>' + made + ' of ' + units + ' made' + (first ? ' · day ' + (daysBetween(first, t) + 1) : '') + '</span></div>';
-        h += '<div class="o-bar big"><i style="width:' + pct + '%"></i></div>';
-        if (o.dueDate && made < units && Core.isOpen(o)) {
-            const left = daysBetween(t, o.dueDate);
-            h += '<p class="o-pace">' + (left > 0 ? 'To finish by ' + shortDate(o.dueDate) + ': about ' + (Math.ceil((units - made) / left * 10) / 10) + ' per day.' : '<span class="late">Past the due date with ' + (units - made) + ' left.</span>') + '</p>';
-        }
-        if (first) {
-            const start = daysBetween(first, t) > 29 ? new Date(parseDay(t).getTime() - 29 * 86400000) : parseDay(first);
-            const maxU = Math.max(1, ...Object.values(byDay));
-            let cells = '';
-            for (let d = new Date(start); d <= parseDay(t); d.setDate(d.getDate() + 1)) {
-                const ds = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-                const u = byDay[ds] || 0;
-                const lvl = u ? Math.min(3, Math.ceil(u / maxU * 3)) : 0;
-                cells += '<i class="lv' + lvl + (ds === t ? ' today' : '') + '" title="' + shortDate(ds) + ': ' + (u ? u + ' made' : 'no work logged') + '"></i>';
-            }
-            h += '<div class="o-strip" aria-label="Work log, one square per day">' + cells + '</div><p class="o-legend">Each square is a day. Dashed = nothing logged.</p>';
-        }
-        h += log.length ? log.map(p => entryRow('progress', p.id,
-            shortDate(p.date) + ' · ' + (num(p.units) ? '+' + p.units + ' made' : 'no units') + (num(p.hours) ? ' · ' + p.hours + 'h' : ''),
-            esc(p.note || ''), '', isLate(p))).join('') : '<p class="o-none">Nothing logged yet. Log what you make each day.</p>';
+            esc(c.name || c.item), shortDate(c.date) + ' · ' + (COST_LABEL[c.category] || 'Other') + (c.supplier ? ' · ' + esc(c.supplier) : ''),
+            '<span class="friction">' + money(c.amount) + '</span>', isLate(c))).join('')
+            : '<p class="o-none">Costs for the whole order, such as delivery. Each item keeps its own materials and costs.</p>';
         return h + '</div>';
     }
 
     function secInfo(o) {
         const r = (l, v) => v ? '<div class="signal-row"><span class="signal-label">' + l + '</span><span class="signal-value">' + v + '</span></div>' : '';
-        return '<div class="o-sec"><h4>Details <button type="button" class="o-link" data-oact="edit">Edit</button></h4>' +
+        return '<div class="o-sec"><h4>Client and agreement <button type="button" class="o-link" data-oact="edit">Edit</button></h4>' +
             r('Client', esc(o.clientName)) +
             r('Phone', o.clientPhone ? '<a class="o-tel" href="tel:' + esc(o.clientPhone.replace(/[^\d+]/g, '')) + '">' + esc(o.clientPhone) + '</a>' : '') +
             r('Deliver to', esc(o.address)) +
@@ -661,6 +747,34 @@
         return '<div class="o-sec"><h4>History</h4>' + rows.map(r => '<div class="o-hist"><span>' + shortDate(r.date) + '</span>' + esc(r.text) + '</div>').join('') + '</div>';
     }
 
+    // Production cost of the whole order: every item plus costs shared across the order
+    function secCostBreakdown(o) {
+        const its = itemsOf(o), c = Core.costs(o), total = Core.total(o);
+        const shared = { material: 0, labour: 0, other: 0 };
+        (o.costs || []).forEach(x => { const k = x.category === 'material' ? 'material' : x.category === 'labour' ? 'labour' : 'other'; shared[k] += num(x.amount); });
+        const row = (name, m, l, ot, tot, attrs) => '<tr ' + (attrs || '') + '><td>' + name + '</td><td>' + money(m) + '</td><td>' + money(l) + '</td><td>' + money(ot) + '</td><td><b>' + money(tot) + '</b></td></tr>';
+        let h = '<div class="o-sec"><h4>Production cost <span class="o-hbtns"><button type="button" class="o-link" data-oact="mat">＋ Materials</button><button type="button" class="o-link" data-oact="cost">＋ Labour / cost</button></span></h4>';
+        h += '<div class="o-tablewrap small"><table class="o-mini"><thead><tr><th>Item</th><th>Materials</th><th>Labour</th><th>Other</th><th>Total</th></tr></thead><tbody>';
+        its.forEach(i => { const ic = Core.itemCosts(i); h += row(esc(i.name), ic.material, ic.labour, ic.transport + ic.other, ic.total, 'class="tap" data-oact="open-item" data-iid="' + i.id + '"'); });
+        if (c.shared) h += row('Whole order', shared.material, shared.labour, shared.other, c.shared);
+        h += '</tbody><tfoot><tr><td>Total</td><td>' + money(c.material) + '</td><td>' + money(c.labour) + '</td><td>' + money(c.transport + c.other) + '</td><td class="friction">' + money(c.total) + '</td></tr></tfoot></table></div>';
+        h += '<p class="o-legend">' + (total > 0 ? 'Costs are ' + Math.round(c.total / total * 100) + '% of the order value of ' + money(total) + '. ' : '') + 'Every cost also appears in the order timeline and on the main Timeline.</p></div>';
+        return h;
+    }
+
+    // This order's books: events with the running client and contractor accounts
+    function secLedger(o) {
+        const rows = ledger(o);
+        let h = '<div class="o-sec"><h4>Order timeline <span class="o-ist ' + (Core.isClosed(o) ? 'done' : 'making') + '">' + (rows.length ? rows[rows.length - 1].status : 'Open') + '</span></h4>';
+        h += '<div class="o-tablewrap small"><table class="o-mini o-led"><thead><tr><th>Date</th><th>Event</th><th>Amount</th><th title="What the client has paid so far">Client acct</th><th title="What the client still owes you">Contractor acct</th></tr></thead><tbody>';
+        rows.forEach(r => {
+            const a = ledgerAmount(r);
+            h += '<tr class="t-' + r.type + '"><td>' + shortDate(r.date) + (r.late ? ' 📝' : '') + '</td><td>' + esc(r.label) + '<small>' + esc((r.itemName && r.type !== 'payment' ? r.itemName + (r.qty && r.each != null ? ' · ' + r.qty + ' × ' + money(r.each) : '') : '') + (r.details ? (r.itemName && r.type !== 'payment' ? ' · ' : '') + r.details : '')) + '</small></td>' +
+                '<td class="n ' + a.c + '">' + a.t + '</td><td class="n">' + money(r.clientAcct) + '</td><td class="n">' + money(r.contractorAcct) + '</td></tr>';
+        });
+        return h + '</tbody></table></div><p class="o-legend">Client account = paid so far. Contractor account = still owed to you. When the order is completed both settle and the books balance.</p></div>';
+    }
+
     function renderDetail() {
         const o = getOrder(ui.detailId);
         const el = body('order-detail-modal');
@@ -669,23 +783,115 @@
         el.innerHTML =
             '<div class="modal-header"><div><h2>' + esc(o.orderNo) + ' · ' + esc(o.clientName) + '</h2><span class="o-badge ' + st.cls + '">' + st.label + '</span>' + (o.lateEntry ? ' <span class="o-late-tag">📝 Late entry</span>' : '') + '</div>' +
             '<button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
-            secPipeline(o) + secActions(o) + secMoney(o) + secProgress(o) + secPayments(o) + secCosts(o) + secItems(o) + secInfo(o) + secHistory(o) +
+            secPipeline(o) + secActions(o) + secMoney(o) + secItems(o) + secCostBreakdown(o) + secPayments(o) + secShared(o) + secLedger(o) + secInfo(o) + secHistory(o) +
             '<button type="button" class="o-btn danger o-delete" data-oact="delete">Delete this order</button>';
     }
-
     function openDetail(id) { ui.detailId = id; renderDetail(); openModal('order-detail-modal'); }
 
     // ============================================
-    // ORDER FORM (create / edit)
+    // ORDER ITEM SCREEN
     // ============================================
-    function itemRow(i) {
-        i = i || {};
-        return '<div class="oi-row" data-iid="' + esc(i.id || '') + '">' +
-            '<input class="oi-name" placeholder="Item, e.g. Shoe rack" value="' + esc(i.name || '') + '" required>' +
-            '<input class="oi-qty" type="number" min="1" step="1" placeholder="Qty" value="' + esc(i.qty || '') + '" required aria-label="Quantity">' +
-            '<input class="oi-price" type="number" min="0" step="1" placeholder="Price" value="' + esc(i.unitPrice != null ? i.unitPrice : '') + '" required aria-label="Unit price">' +
+    function itemProgressSection(i, o) {
+        const t = localToday(), units = num(i.qty), made = Core.itemProduced(i), pct = Core.itemPercent(i);
+        const log = (i.progress || []).slice().sort((a, b) => a.date < b.date ? 1 : -1);
+        const byDay = {};
+        (i.progress || []).forEach(p => { byDay[p.date] = (byDay[p.date] || 0) + num(p.units); });
+        const first = Core.firstProgressDate(i);
+        let h = '<div class="o-sec"><h4>Making it <button type="button" class="o-link" data-oact="i-prog">＋ Log day</button></h4>';
+        h += '<div class="o-prog-head"><b>' + pct + '%</b><span>' + made + ' of ' + units + ' made' + (first ? ' · day ' + (daysBetween(first, t) + 1) : '') + '</span></div>';
+        h += '<div class="o-bar big"><i style="width:' + pct + '%"></i></div>';
+        const due = i.plannedEnd || o.dueDate;
+        if (due && made < units && Core.isOpen(o)) {
+            const left = daysBetween(t, due);
+            h += '<p class="o-pace">' + (left > 0 ? 'To finish by ' + shortDate(due) + ': about ' + (Math.ceil((units - made) / left * 10) / 10) + ' per day.' : '<span class="late">Past the finish date with ' + (units - made) + ' left.</span>') + '</p>';
+        }
+        if (first) {
+            const start = daysBetween(first, t) > 29 ? shiftDay(t, -29) : first;
+            const maxU = Math.max(1, ...Object.values(byDay));
+            let cells = '';
+            for (let d = start; d <= t; d = shiftDay(d, 1)) {
+                const u = byDay[d] || 0, lvl = u ? Math.min(3, Math.ceil(u / maxU * 3)) : 0;
+                cells += '<i class="lv' + lvl + (d === t ? ' today' : '') + '" title="' + shortDate(d) + ': ' + (u ? u + ' made' : 'no work logged') + '"></i>';
+            }
+            h += '<div class="o-strip" aria-label="Work log, one square per day">' + cells + '</div><p class="o-legend">Each square is a day. Dashed = nothing logged.</p>';
+        }
+        h += log.length ? log.map(p => entryRow('progress', p.id,
+            shortDate(p.date) + ' · ' + (num(p.units) ? '+' + p.units + ' made' : 'no units') + (num(p.hours) ? ' · ' + p.hours + 'h' : ''),
+            esc(p.note || ''), '', isLate(p), i.id)).join('') : '<p class="o-none">Nothing logged yet. Log what you make each day.</p>';
+        return h + '</div>';
+    }
+
+    function renderItemModal() {
+        const it = getItem(ui.itemId), el = body('order-item-modal');
+        if (!it || !el) return;
+        const o = getOrder(it.orderId);
+        if (!o) return;
+        const c = Core.itemCosts(it), line = Core.line(it), profit = line - c.total, st = Core.itemStatus(it);
+        const mats = (it.costs || []).filter(x => x.category === 'material').sort((a, b) => a.date < b.date ? -1 : 1);
+        const others = (it.costs || []).filter(x => x.category !== 'material').sort((a, b) => a.date < b.date ? -1 : 1);
+        const stat = (l, v, cls) => '<div><b class="' + (cls || '') + '">' + v + '</b><span>' + l + '</span></div>';
+        const meas = measurementsText(it);
+
+        let h = '<div class="modal-header"><div><h2>' + esc(it.name) + '</h2><span class="o-ist ' + st + '">' + ITEM_STATUS[st] + '</span> <span class="oi-order">' + esc(o.orderNo) + ' · ' + esc(o.clientName) + '</span></div>' +
+            '<button class="modal-close" data-oclose aria-label="Close">&times;</button></div>';
+        h += '<div class="o-stats">' + stat('Order value', money(line)) + stat('Production cost', money(c.total), c.total ? 'friction' : '') +
+            stat('Cost per unit', money(Core.unitCost(it))) + stat(Math.round(line ? profit / line * 100 : 0) + '% margin', money(profit), profit >= 0 ? 'support' : 'friction') + '</div>';
+
+        h += '<div class="o-sec"><h4>Item details <button type="button" class="o-link" data-oact="i-edit">Edit</button></h4>' +
+            '<div class="signal-row"><span class="signal-label">Quantity</span><span class="signal-value">' + esc(it.qty) + ' @ ' + money(it.unitPrice) + '</span></div>' +
+            (meas ? '<div class="signal-row"><span class="signal-label">Measurements</span><span class="signal-value">' + esc(meas) + '</span></div>' : '') +
+            (it.plannedStart || it.plannedEnd ? '<div class="signal-row"><span class="signal-label">Planned</span><span class="signal-value">' + (it.plannedStart ? shortDate(it.plannedStart) : '…') + ' to ' + (it.plannedEnd ? shortDate(it.plannedEnd) : '…') + '</span></div>' : '') +
+            (it.description ? '<p class="o-notes">' + esc(it.description) + '</p>' : '<p class="o-none">No description yet. Add size, wood, colour and finish under Edit.</p>') + '</div>';
+
+        h += itemProgressSection(it, o);
+
+        h += '<div class="o-sec"><h4>Materials <button type="button" class="o-link" data-oact="i-mat">＋ Add material</button></h4>';
+        if (mats.length) {
+            h += '<div class="o-tablewrap small"><table class="o-mini"><thead><tr><th>Material</th><th>Qty</th><th>Unit cost</th><th>Amount</th><th></th></tr></thead><tbody>' +
+                mats.map(m => '<tr><td>' + esc(m.name || m.item) + '<small>' + (isLate(m) ? '📝 ' : '') + shortDate(m.date) + (m.supplier ? ' · ' + esc(m.supplier) : '') + '</small></td>' +
+                    '<td>' + esc(m.qty != null ? m.qty : 1) + ' ' + esc(m.unit || '') + '</td><td>' + money(m.unitCost != null ? m.unitCost : m.amount) + '</td><td class="friction">' + money(m.amount) + '</td>' +
+                    '<td class="o-row-btns"><button type="button" class="edit-btn-sm" data-oact="e-edit" data-kind="material" data-eid="' + m.id + '" data-iid="' + it.id + '" aria-label="Edit">✎</button>' +
+                    '<button type="button" class="delete-btn" data-oact="e-del" data-kind="material" data-eid="' + m.id + '" data-iid="' + it.id + '" aria-label="Delete">✕</button></td></tr>').join('') +
+                '</tbody><tfoot><tr><td colspan="3">Materials total</td><td class="friction">' + money(c.material) + '</td><td></td></tr></tfoot></table></div>';
+        } else h += '<p class="o-none">No materials logged yet.</p>';
+        h += '</div>';
+
+        h += '<div class="o-sec"><h4>Labour and other costs <button type="button" class="o-link" data-oact="i-cost">＋ Add cost</button></h4>';
+        h += others.length ? others.map(x => entryRow('icost', x.id, esc(x.name || x.item), shortDate(x.date) + ' · ' + (COST_LABEL[x.category] || 'Other'), '<span class="friction">' + money(x.amount) + '</span>', isLate(x), it.id)).join('')
+            : '<p class="o-none">None yet.</p>';
+        h += '</div>';
+
+        h += '<div class="o-sec"><h4>Aggregate production cost</h4>' +
+            '<div class="signal-row"><span class="signal-label">Materials</span><span class="signal-value">' + money(c.material) + '</span></div>' +
+            '<div class="signal-row"><span class="signal-label">Labour</span><span class="signal-value">' + money(c.labour) + '</span></div>' +
+            '<div class="signal-row"><span class="signal-label">Transport and other</span><span class="signal-value">' + money(c.transport + c.other) + '</span></div>' +
+            '<div class="signal-row"><span class="signal-label"><b>Total</b></span><span class="signal-value friction"><b>' + money(c.total) + '</b></span></div></div>';
+
+        if (Core.isOpen(o)) h += '<button type="button" class="o-btn danger o-delete" data-oact="i-del">Remove this item</button>';
+        el.innerHTML = h;
+    }
+    function openItem(id) {
+        const it = getItem(id);
+        if (!it) return;
+        ui.itemId = id; ui.detailId = it.orderId;
+        renderItemModal(); openModal('order-item-modal');
+    }
+
+    // ============================================
+    // ORDER FORM (create / edit the agreement)
+    // ============================================
+    function itemRow() {
+        return '<div class="oi-row">' +
+            '<input class="oi-name" placeholder="Item, e.g. Shoe rack" required>' +
+            '<input class="oi-qty" type="number" min="1" step="1" placeholder="Qty" value="1" required aria-label="Quantity">' +
+            '<input class="oi-price" type="number" min="0" step="1" placeholder="Price" required aria-label="Unit price">' +
             '<button type="button" class="delete-btn" data-oact="rm-item" aria-label="Remove item">✕</button>' +
-            '<input class="oi-spec" placeholder="Size, wood, colour, finish…" value="' + esc(i.spec || '') + '"></div>';
+            '<input class="oi-spec" placeholder="Describe it: wood, colour, finish…">' +
+            '<details class="oi-more"><summary>Add measurements</summary><div class="form-row o-meas">' +
+            '<input class="oi-l" type="number" min="0" step="any" placeholder="Length" aria-label="Length"><input class="oi-w" type="number" min="0" step="any" placeholder="Width" aria-label="Width">' +
+            '<input class="oi-h" type="number" min="0" step="any" placeholder="Height" aria-label="Height">' +
+            '<select class="oi-u" aria-label="Unit">' + MEAS_UNITS.map(u => '<option value="' + u + '">' + u + '</option>').join('') + '</select></div>' +
+            '<input class="oi-mnote" placeholder="Other measurements, e.g. 5 shelves"></details></div>';
     }
 
     function openForm(id, late) {
@@ -696,7 +902,6 @@
         const yest = shiftDay(t, -1);
         const dateVal = o ? o.orderDate : (asLate ? yest : t);
         const clients = [...new Set(orders().map(x => x.clientName).filter(Boolean))];
-        const items = o && o.items.length ? o.items.map(itemRow).join('') : itemRow({ qty: 1 });
         body('order-form-modal').innerHTML =
             '<div class="modal-header"><h2>' + (o ? 'Edit ' + esc(o.orderNo) : (asLate ? 'Late entry order' : 'New order')) + '</h2><button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
             '<form id="o-form" autocomplete="off">' +
@@ -708,8 +913,10 @@
             '<div class="form-row"><div class="form-group"><label for="of-date">Order date</label><input id="of-date" type="date" required min="' + originDate() + '" max="' + (asLate ? yest : t) + '" value="' + dateVal + '"></div>' +
             '<div class="form-group"><label for="of-due">Due date</label><input id="of-due" type="date" value="' + esc(o ? o.dueDate : '') + '"></div></div>' +
             '<p id="of-date-hint" class="o-hint"></p>' +
-            '<div class="form-group"><label>Items</label><div id="of-items">' + items + '</div>' +
-            '<button type="button" class="o-btn" data-oact="add-item" style="margin-top:6px;">＋ Add another item</button></div>' +
+            (o ? '<p class="o-hint">Items, measurements, materials and costs are edited from the order screen (tap an item).</p>'
+                : '<div class="form-group"><label>Items ordered</label><div id="of-items">' + itemRow() + '</div>' +
+                '<button type="button" class="o-btn" data-oact="add-item-row" style="margin-top:6px;">＋ Add another item</button>' +
+                '<p class="o-hint" style="margin-top:6px;">You can add measurements and materials to each item after registering.</p></div>') +
             '<div class="form-row"><div class="form-group"><label for="of-discount">Discount (Ksh)</label><input id="of-discount" type="number" min="0" step="1" value="' + esc(o ? o.discount || '' : '') + '" placeholder="0"></div>' +
             '<div class="form-group"><label>Order value</label><div id="of-total" class="o-total">Ksh 0</div></div></div>' +
             (o ? '' : '<div class="o-dep"><label>Deposit received now (optional)</label><div class="form-row">' +
@@ -717,10 +924,9 @@
                 '<div class="form-group"><select id="of-dep-method"><option value="mpesa">M-Pesa</option><option value="cash">Cash</option><option value="bank">Bank</option><option value="other">Other</option></select></div></div>' +
                 '<div class="form-row"><div class="form-group"><label for="of-dep-date">Deposit date</label><input id="of-dep-date" type="date" min="' + dateVal + '" max="' + t + '" value="' + dateVal + '"></div>' +
                 '<div class="form-group"><label for="of-dep-ref">Reference</label><input id="of-dep-ref" placeholder="M-Pesa code"></div></div></div>') +
-            '<div class="form-group"><label for="of-notes">Notes</label><textarea id="of-notes" rows="2" placeholder="Anything agreed with the client">' + esc(o ? o.notes : '') + '</textarea></div>' +
+            '<div class="form-group"><label for="of-notes">Agreement notes</label><textarea id="of-notes" rows="2" placeholder="Terms agreed with the client">' + esc(o ? o.notes : '') + '</textarea></div>' +
             '<button type="submit" class="submit-btn">' + (o ? 'Save changes' : 'Register order') + '</button></form>';
-        updateFormTotal();
-        updateDateHint();
+        updateFormTotal(); updateDateHint();
         openModal('order-form-modal');
     }
 
@@ -731,7 +937,6 @@
         el.className = 'o-hint' + (late ? ' warn' : '');
         el.textContent = late ? '📝 Late entry: this order will be marked as recorded after ' + formatDate(d) + '.' : 'Dated today.';
     }
-    // Keep the deposit date in step with the order date until the user sets it themselves
     function syncDepDate() {
         const el = document.getElementById('of-dep-date');
         if (!el) return;
@@ -739,36 +944,38 @@
         if (d) el.min = d;
         if (!el.dataset.touched && d) el.value = d;
     }
-
     function updateFormTotal() {
         const el = document.getElementById('of-total');
         if (!el) return;
         let sub = 0;
-        document.querySelectorAll('#of-items .oi-row').forEach(r => {
-            sub += num(r.querySelector('.oi-qty').value) * num(r.querySelector('.oi-price').value);
-        });
+        const rows = document.querySelectorAll('#of-items .oi-row');
+        if (rows.length) rows.forEach(r => { sub += num(r.querySelector('.oi-qty').value) * num(r.querySelector('.oi-price').value); });
+        else { const o = getOrder(ui.formEditId); sub = o ? Core.subtotal(o) : 0; }
         el.textContent = money(Math.max(0, sub - num(val('of-discount'))));
     }
 
     async function submitForm() {
         const t = localToday();
-        const rows = [...document.querySelectorAll('#of-items .oi-row')];
-        const items = rows.map(r => ({
-            id: r.dataset.iid || genId(),
-            name: r.querySelector('.oi-name').value.trim(),
-            qty: num(r.querySelector('.oi-qty').value),
-            unitPrice: num(r.querySelector('.oi-price').value),
-            spec: r.querySelector('.oi-spec').value.trim()
-        }));
+        const existing = ui.formEditId != null ? getOrder(ui.formEditId) : null;
         const client = val('of-client').trim();
         const orderDate = val('of-date'), dueDate = val('of-due');
         const discount = num(val('of-discount'));
         if (!client) return toast('Enter the client name', 'error');
-        if (!items.length || items.some(i => !i.name || i.qty < 1)) return toast('Each item needs a name and a quantity of at least 1', 'error');
         if (orderDate > t) return toast('The order date cannot be in the future', 'error');
         if (orderDate < originDate()) return toast('The order date is before the venture started', 'error');
         if (dueDate && dueDate < orderDate) return toast('The due date is before the order date', 'error');
-        const sub = items.reduce((s, i) => s + i.qty * i.unitPrice, 0);
+
+        let rows = [], sub;
+        if (existing) sub = Core.subtotal(existing);
+        else {
+            rows = [...document.querySelectorAll('#of-items .oi-row')].map(r => ({
+                name: r.querySelector('.oi-name').value.trim(), qty: num(r.querySelector('.oi-qty').value),
+                unitPrice: num(r.querySelector('.oi-price').value), description: r.querySelector('.oi-spec').value.trim(),
+                measurements: { l: num(r.querySelector('.oi-l').value) || '', w: num(r.querySelector('.oi-w').value) || '', h: num(r.querySelector('.oi-h').value) || '', unit: r.querySelector('.oi-u').value, note: r.querySelector('.oi-mnote').value.trim() }
+            }));
+            if (!rows.length || rows.some(i => !i.name || i.qty < 1)) return toast('Each item needs a name and a quantity of at least 1', 'error');
+            sub = rows.reduce((s, i) => s + i.qty * i.unitPrice, 0);
+        }
         if (discount < 0 || discount > sub) return toast('The discount cannot be more than the items total', 'error');
         const dep = num(val('of-dep')), depDate = val('of-dep-date') || orderDate;
         if (dep > 0) {
@@ -777,34 +984,30 @@
             if (dep > Math.max(0, sub - discount)) return toast('The deposit is more than the order value', 'error');
         }
         // Late = dated earlier than the day it is recorded (for edits, the day it was first recorded)
-        const existing = ui.formEditId != null ? getOrder(ui.formEditId) : null;
         const recordedOn = existing ? (dateOf(existing.createdAt) || t) : t;
-
         const data = {
             clientName: client, clientPhone: val('of-phone').trim(), address: val('of-address').trim(),
-            orderDate: orderDate, dueDate: dueDate || '', items: items, discount: discount, notes: val('of-notes').trim(),
+            orderDate: orderDate, dueDate: dueDate || '', discount: discount, notes: val('of-notes').trim(),
             lateEntry: orderDate < recordedOn
         };
 
-        if (ui.formEditId != null) {
-            const o = getOrder(ui.formEditId);
-            if (!o) return;
-            Object.assign(o, data);
+        if (existing) {
+            Object.assign(existing, data);
             closeModal('order-form-modal');
-            await commit(o, { msg: 'Order updated' });
-            openDetail(o.id);
+            await commit(existing, { msg: 'Order updated' });
+            openDetail(existing.id);
             return;
         }
 
         const o = Object.assign({
             ventureId: AppState.currentVentureId, userId: userId(), orderNo: nextOrderNo(),
             status: 'active', stage: 'registered', stageHistory: [{ stage: 'registered', date: orderDate }],
-            statusHistory: [], payments: [], costs: [], progress: [], createdAt: new Date().toISOString()
+            statusHistory: [], payments: [], costs: [], createdAt: new Date().toISOString()
         }, data);
         try { o.id = await window.db.add('orders', o); }
-        catch (e) { console.warn('DB add (orders) failed, memory only:', e); o.id = Date.now() * 1000 + Math.floor(Math.random() * 1000); }
+        catch (e) { console.warn('DB add (orders) failed, memory only:', e); o.id = fallbackId(); }
         orders().push(o);
-
+        for (let k = 0; k < rows.length; k++) await addItemRec(makeItem(o, rows[k], k));
         if (dep > 0) {
             o.payments.push({ id: genId(), date: depDate, amount: dep, method: val('of-dep-method') || 'cash', ref: val('of-dep-ref').trim(), note: '', loggedOn: t });
             advanceTo(o, 'deposit', depDate);
@@ -816,17 +1019,30 @@
     }
 
     // ============================================
-    // ENTRY MODAL: payment / cost / progress
+    // ENTRY MODAL: payment, shared cost, item, material, item cost, progress
     // ============================================
-    function openEntry(kind, orderId, entryId) {
+    function entryList(o, kind, item) {
+        if (kind === 'payment') return o.payments;
+        if (kind === 'cost') return o.costs;
+        if (!item) return [];
+        return kind === 'progress' ? item.progress : item.costs;
+    }
+
+    function openEntry(kind, orderId, entryId, itemId) {
         const o = getOrder(orderId);
         if (!o) return;
-        const list = kind === 'payment' ? o.payments : kind === 'cost' ? o.costs : o.progress;
-        const e = entryId ? list.find(x => x.id === entryId) : null;
-        ui.entry = { kind: kind, orderId: orderId, entryId: entryId || null };
+        const its = itemsOf(o);
+        let item = itemId != null ? getItem(itemId) : null;
+        const needsItem = kind === 'material' || kind === 'icost' || kind === 'progress';
+        if (needsItem && !item && its.length === 1) item = its[0];
+        const e = entryId ? (kind === 'item' ? getItem(entryId) : entryList(o, kind, item).find(x => x.id === entryId)) : null;
+        ui.entry = { kind: kind, orderId: orderId, entryId: entryId || null, itemId: item ? item.id : null };
         const t = localToday();
-        const dateF = '<div class="form-group"><label for="oe-date">Date</label><input id="oe-date" type="date" required min="' + originDate() + '" max="' + t + '" value="' + (e ? e.date : t) + '"></div>';
-        let title, fields;
+        const dateF = '<div class="form-group"><label for="oe-date">Date</label><input id="oe-date" type="date" required min="' + o.orderDate + '" max="' + t + '" value="' + (e ? e.date : t) + '"></div>';
+        const itemSel = (needsItem && !item)
+            ? '<div class="form-group"><label for="oe-itemsel">Which item?</label><select id="oe-itemsel">' + its.map(i => '<option value="' + i.id + '">' + esc(i.qty + ' × ' + i.name) + '</option>').join('') + '</select></div>' : '';
+        let title, fields, useDate = true;
+
         if (kind === 'payment') {
             title = 'Payment';
             const out = Core.outstanding(o);
@@ -836,39 +1052,106 @@
                 Object.keys(METHOD_LABEL).map(k => '<option value="' + k + '"' + ((e ? e.method : 'mpesa') === k ? ' selected' : '') + '>' + METHOD_LABEL[k] + '</option>').join('') + '</select></div>' +
                 '<div class="form-group"><label for="oe-ref">Reference</label><input id="oe-ref" value="' + esc(e ? e.ref : '') + '" placeholder="M-Pesa code"></div></div>' +
                 '<div class="form-group"><label for="oe-note">Note</label><input id="oe-note" value="' + esc(e ? e.note : '') + '"></div>';
-        } else if (kind === 'cost') {
-            title = 'Cost';
-            fields = '<div class="form-group"><label for="oe-cat">Type</label><select id="oe-cat">' +
-                Object.keys(COST_LABEL).map(k => '<option value="' + k + '"' + ((e ? e.category : 'material') === k ? ' selected' : '') + '>' + COST_LABEL[k] + '</option>').join('') + '</select></div>' +
-                '<div class="form-group"><label for="oe-item">What was it for?</label><input id="oe-item" required value="' + esc(e ? e.item : '') + '" placeholder="e.g. 12 boards, nails, varnish"></div>' +
+        } else if (kind === 'cost' || kind === 'icost') {
+            title = kind === 'cost' ? 'Shared cost' : 'Cost';
+            const cats = kind === 'cost' ? ['labour', 'transport', 'material', 'other'] : ['labour', 'transport', 'other'];
+            const appliesTo = (kind === 'cost' && !e)
+                ? '<div class="form-group"><label for="oe-applies">This cost is for</label><select id="oe-applies"><option value="">The whole order (shared)</option>' + its.map(i => '<option value="' + i.id + '">' + esc(i.qty + ' × ' + i.name) + '</option>').join('') + '</select></div>' : '';
+            fields = (kind === 'cost' && e ? '<p class="o-hint">Shared by the whole order.</p>' : '') + appliesTo + itemSel +
+                '<div class="form-group"><label for="oe-cat">Type</label><select id="oe-cat">' +
+                cats.map(k => '<option value="' + k + '"' + ((e ? e.category : cats[0]) === k ? ' selected' : '') + '>' + COST_LABEL[k] + '</option>').join('') + '</select></div>' +
+                '<div class="form-group"><label for="oe-name">What was it for?</label><input id="oe-name" required value="' + esc(e ? (e.name || e.item) : '') + '" placeholder="e.g. Carpenter wages, delivery to Nakuru"></div>' +
                 '<div class="form-row"><div class="form-group"><label for="oe-amount">Amount (Ksh)</label><input id="oe-amount" type="number" min="1" step="1" required value="' + (e ? e.amount : '') + '"></div>' +
+                '<div class="form-group"><label for="oe-supplier">Paid to</label><input id="oe-supplier" value="' + esc(e ? e.supplier : '') + '"></div></div>';
+        } else if (kind === 'material') {
+            title = 'Material';
+            fields = itemSel +
+                '<div class="form-group"><label for="oe-name">Material</label><input id="oe-name" required value="' + esc(e ? (e.name || e.item) : '') + '" placeholder="e.g. Cypress boards 2x4"></div>' +
+                '<div class="form-row"><div class="form-group"><label for="oe-qty">Quantity</label><input id="oe-qty" type="number" min="0.01" step="any" required value="' + (e && e.qty != null ? e.qty : 1) + '"></div>' +
+                '<div class="form-group"><label for="oe-unit">Unit</label><input id="oe-unit" list="oe-units" value="' + esc(e ? e.unit : 'pc') + '"><datalist id="oe-units">' + MAT_UNITS.map(u => '<option value="' + u + '">').join('') + '</datalist></div>' +
+                '<div class="form-group"><label for="oe-ucost">Unit cost</label><input id="oe-ucost" type="number" min="0.01" step="any" required value="' + (e ? (e.unitCost != null ? e.unitCost : e.amount) : '') + '"></div></div>' +
+                '<div class="form-row"><div class="form-group"><label>Amount</label><div id="oe-total" class="o-total">' + money(e ? e.amount : 0) + '</div></div>' +
                 '<div class="form-group"><label for="oe-supplier">Bought from</label><input id="oe-supplier" value="' + esc(e ? e.supplier : '') + '" placeholder="Supplier"></div></div>';
-        } else {
+        } else if (kind === 'progress') {
             title = 'Progress';
-            const left = Math.max(0, Core.units(o) - Core.produced(o) + (e ? num(e.units) : 0));
-            fields = '<p class="o-hint">Still to make: <b>' + left + '</b> of ' + Core.units(o) + '</p>' +
+            const base = item || its[0];
+            const left = base ? Math.max(0, num(base.qty) - Core.itemProduced(base) + (e ? num(e.units) : 0)) : 0;
+            fields = itemSel + (item ? '<p class="o-hint">' + esc(item.name) + ' · still to make: <b>' + left + '</b> of ' + esc(item.qty) + '</p>' : '') +
                 '<div class="form-row"><div class="form-group"><label for="oe-units">Units made this day</label><input id="oe-units" type="number" min="0" step="1" value="' + (e ? e.units : '') + '" placeholder="0"></div>' +
                 '<div class="form-group"><label for="oe-hours">Hours worked</label><input id="oe-hours" type="number" min="0" step="0.5" value="' + (e && e.hours ? e.hours : '') + '" placeholder="optional"></div></div>' +
                 '<div class="form-group"><label for="oe-note">What was done</label><textarea id="oe-note" rows="2" placeholder="e.g. Cut and sanded 4 frames">' + esc(e ? e.note : '') + '</textarea></div>';
+        } else {   // item
+            title = 'Item'; useDate = false;
+            const m = (e && e.measurements) || {};
+            fields = (!e ? '<div class="form-group"><label for="oi-date">Date added to the order</label><input id="oi-date" type="date" required min="' + o.orderDate + '" max="' + t + '" value="' + t + '"></div>' : '') +
+                '<div class="form-group"><label for="oi-name">Item name</label><input id="oi-name" required value="' + esc(e ? e.name : '') + '" placeholder="e.g. Shoe rack"></div>' +
+                '<div class="form-group"><label for="oi-desc">Description</label><textarea id="oi-desc" rows="2" placeholder="Wood, colour, finish, number of shelves…">' + esc(e ? e.description : '') + '</textarea></div>' +
+                '<div class="form-row"><div class="form-group"><label for="oi-qty">Quantity</label><input id="oi-qty" type="number" min="1" step="1" required value="' + (e ? e.qty : 1) + '"></div>' +
+                '<div class="form-group"><label for="oi-price">Price each (Ksh)</label><input id="oi-price" type="number" min="0" step="1" required value="' + (e ? e.unitPrice : '') + '"></div></div>' +
+                '<label class="o-fl">Measurements</label><div class="form-row o-meas">' +
+                '<input id="oi-l" type="number" min="0" step="any" placeholder="Length" value="' + esc(m.l || '') + '" aria-label="Length">' +
+                '<input id="oi-w" type="number" min="0" step="any" placeholder="Width" value="' + esc(m.w || '') + '" aria-label="Width">' +
+                '<input id="oi-h" type="number" min="0" step="any" placeholder="Height" value="' + esc(m.h || '') + '" aria-label="Height">' +
+                '<select id="oi-unit" aria-label="Unit">' + MEAS_UNITS.map(u => '<option value="' + u + '"' + ((m.unit || 'cm') === u ? ' selected' : '') + '>' + u + '</option>').join('') + '</select></div>' +
+                '<div class="form-group"><input id="oi-mnote" placeholder="Other measurements, e.g. 5 shelves, 30 cm apart" value="' + esc(m.note || '') + '"></div>' +
+                '<div class="form-row"><div class="form-group"><label for="oi-ps">Plan to start</label><input id="oi-ps" type="date" value="' + esc(e ? e.plannedStart : '') + '"></div>' +
+                '<div class="form-group"><label for="oi-pe">Plan to finish</label><input id="oi-pe" type="date" value="' + esc(e ? e.plannedEnd : '') + '"></div></div>';
         }
         body('order-entry-modal').innerHTML =
             '<div class="modal-header"><h2>' + (e ? 'Edit ' : 'Add ') + title.toLowerCase() + ' · ' + esc(o.orderNo) + '</h2><button class="modal-close" data-oclose aria-label="Close">&times;</button></div>' +
-            '<form id="o-entry-form">' + dateF + fields + '<button type="submit" class="submit-btn">' + (e ? 'Save changes' : 'Save') + '</button></form>';
+            '<form id="o-entry-form">' + (useDate ? dateF : '') + fields + '<button type="submit" class="submit-btn">' + (e ? 'Save changes' : 'Save') + '</button></form>';
         openModal('order-entry-modal');
+    }
+
+    function updateMatTotal() {
+        const el = document.getElementById('oe-total');
+        if (el) el.textContent = money(num(val('oe-qty')) * num(val('oe-ucost')));
     }
 
     async function submitEntry() {
         const en = ui.entry, o = en && getOrder(en.orderId);
         if (!o) return;
-        const date = val('oe-date'), t = localToday();
+        const t = localToday();
+        let item = en.itemId != null ? getItem(en.itemId) : null;
+        if (!item && val('oe-itemsel')) item = getItem(Number(val('oe-itemsel')));
+
+        // ----- item details (no date) -----
+        if (en.kind === 'item') {
+            const name = val('oi-name').trim(), qty = num(val('oi-qty')), price = num(val('oi-price'));
+            const ps = val('oi-ps'), pe = val('oi-pe');
+            if (!name || qty < 1) return toast('Enter the item name and a quantity of at least 1', 'error');
+            if (ps && pe && pe < ps) return toast('The finish date is before the start date', 'error');
+            const d = {
+                name: name, description: val('oi-desc').trim(), qty: qty, unitPrice: price, plannedStart: ps, plannedEnd: pe,
+                measurements: { l: num(val('oi-l')) || '', w: num(val('oi-w')) || '', h: num(val('oi-h')) || '', unit: val('oi-unit') || 'cm', note: val('oi-mnote').trim() }
+            };
+            if (en.entryId) {
+                const it = getItem(en.entryId);
+                if (!it) return;
+                if (qty < Core.itemProduced(it) && !confirm('You have logged ' + Core.itemProduced(it) + ' units made, which is more than the new quantity. Continue?')) return;
+                Object.assign(it, d);
+                closeModal('order-entry-modal');
+                return commit(o, { items: [it], msg: 'Item updated' });
+            }
+            const added = val('oi-date') || t;
+            if (added < o.orderDate || added > t) return toast('Choose a date between the order date and today', 'error');
+            d.addedDate = added;
+            const rec = await addItemRec(makeItem(o, d, itemsOf(o).length));
+            closeModal('order-entry-modal');
+            ui.itemId = rec.id;
+            return commit(o, { msg: 'Item added' });
+        }
+
+        const date = val('oe-date');
         if (date > t) return toast('The date cannot be in the future', 'error');
-        if (date < originDate()) return toast('The date is before the venture started', 'error');
+        if (date < o.orderDate) return toast('The date is before the order was opened (' + formatDate(o.orderDate) + ')', 'error');
         const upsert = (list, rec) => {
             const i = en.entryId ? list.findIndex(x => x.id === en.entryId) : -1;
             if (i > -1) { rec.loggedOn = list[i].loggedOn; list[i] = rec; }
             else { rec.loggedOn = t; list.push(rec); }
         };
         const id = en.entryId || genId();
+        const touched = [];
 
         if (en.kind === 'payment') {
             const amount = num(val('oe-amount'));
@@ -879,28 +1162,55 @@
             upsert(o.payments, { id: id, date: date, amount: amount, method: val('oe-method'), ref: val('oe-ref').trim(), note: val('oe-note').trim() });
             advanceTo(o, 'deposit', date);
         } else if (en.kind === 'cost') {
-            const amount = num(val('oe-amount')), item = val('oe-item').trim();
-            if (amount <= 0 || !item) return toast('Enter what it was for and the amount', 'error');
+            const amount = num(val('oe-amount')), name = val('oe-name').trim();
+            if (amount <= 0 || !name) return toast('Enter what it was for and the amount', 'error');
             const cat = val('oe-cat');
-            upsert(o.costs, { id: id, date: date, category: cat, item: item, amount: amount, supplier: val('oe-supplier').trim() });
+            const rec = { id: id, date: date, category: cat, name: name, qty: 1, unit: 'pc', unitCost: amount, amount: amount, supplier: val('oe-supplier').trim() };
+            const target = val('oe-applies') ? getItem(Number(val('oe-applies'))) : null;
+            if (target) { upsert(target.costs, rec); touched.push(target); } else upsert(o.costs, rec);
             if (cat === 'material') advanceTo(o, 'materials', date);
         } else {
-            const units = num(val('oe-units')), note = val('oe-note').trim();
-            if (units <= 0 && !note) return toast('Enter units made or a note about the day', 'error');
-            upsert(o.progress, { id: id, date: date, units: units, hours: num(val('oe-hours')), note: note });
-            if (Core.produced(o) >= Core.units(o)) advanceTo(o, 'ready', date);
-            else if (Core.produced(o) > 0) advanceTo(o, 'production', date);
+            if (!item) return toast('Choose an item', 'error');
+            touched.push(item);
+            if (en.kind === 'material') {
+                const qty = num(val('oe-qty')), uc = num(val('oe-ucost')), name = val('oe-name').trim();
+                if (!name || qty <= 0 || uc <= 0) return toast('Enter the material, quantity and unit cost', 'error');
+                upsert(item.costs, { id: id, date: date, category: 'material', name: name, qty: qty, unit: val('oe-unit').trim() || 'pc', unitCost: uc, amount: Math.round(qty * uc * 100) / 100, supplier: val('oe-supplier').trim() });
+                advanceTo(o, 'materials', date);
+            } else if (en.kind === 'icost') {
+                const amount = num(val('oe-amount')), name = val('oe-name').trim();
+                if (amount <= 0 || !name) return toast('Enter what it was for and the amount', 'error');
+                upsert(item.costs, { id: id, date: date, category: val('oe-cat'), name: name, qty: 1, unit: 'pc', unitCost: amount, amount: amount, supplier: val('oe-supplier').trim() });
+            } else {
+                const units = num(val('oe-units')), note = val('oe-note').trim();
+                if (units <= 0 && !note) return toast('Enter units made or a note about the day', 'error');
+                upsert(item.progress, { id: id, date: date, units: units, hours: num(val('oe-hours')), note: note });
+                advanceFromProgress(o, date);
+            }
         }
         closeModal('order-entry-modal');
-        await commit(o, { msg: en.entryId ? 'Saved' : 'Added' });
+        await commit(o, { items: touched, msg: en.entryId ? 'Saved' : 'Added' });
     }
 
-    async function deleteEntry(kind, eid) {
-        const o = getOrder(ui.detailId);
-        if (!o || !confirm('Delete this ' + (kind === 'cost' ? 'cost' : kind) + ' entry?')) return;
-        const key = kind === 'payment' ? 'payments' : kind === 'cost' ? 'costs' : 'progress';
-        o[key] = o[key].filter(x => x.id !== eid);
-        await commit(o, { msg: 'Deleted' });
+    async function deleteEntry(kind, eid, item) {
+        const o = item ? getOrder(item.orderId) : getOrder(ui.detailId);
+        if (!o || !confirm('Delete this entry?')) return;
+        if (kind === 'payment') o.payments = o.payments.filter(x => x.id !== eid);
+        else if (kind === 'cost') o.costs = o.costs.filter(x => x.id !== eid);
+        else if (item && kind === 'progress') item.progress = item.progress.filter(x => x.id !== eid);
+        else if (item) item.costs = item.costs.filter(x => x.id !== eid);
+        await commit(o, { items: item ? [item] : [], msg: 'Deleted' });
+    }
+
+    async function deleteItem(item) {
+        const o = getOrder(item.orderId);
+        if (!o) return;
+        if (itemsOf(o).length <= 1) return toast('An order needs at least one item. Delete the order instead.', 'warning');
+        if (!confirm('Remove "' + item.name + '" from ' + o.orderNo + '? Its materials, costs and progress are removed too.')) return;
+        await removeItemRec(item);
+        closeModal('order-item-modal');
+        ui.itemId = null;
+        await commit(o, { msg: 'Item removed' });
     }
 
     // ============================================
@@ -951,7 +1261,6 @@
         if (date > t) return toast('The date cannot be in the future', 'error');
         if (date < o.orderDate) return toast('The date is before the order date', 'error');
         let msg = '';
-
         if (a.kind === 'deliver') {
             const by = val('oa-by').trim(), pay = num(val('oa-pay'));
             if (pay > Core.outstanding(o)) return toast('Payment is more than the balance', 'error');
@@ -964,9 +1273,7 @@
         } else if (a.kind === 'postpone') {
             const reason = val('oa-reason').trim(), resume = val('oa-resume');
             if (!reason || !resume) return toast('Enter a reason and a resume date', 'error');
-            o.status = 'postponed';
-            o.postponed = { date: date, reason: reason, resumeDate: resume };
-            o.dueDate = resume;
+            o.status = 'postponed'; o.postponed = { date: date, reason: reason, resumeDate: resume }; o.dueDate = resume;
             stampStatus(o, date, 'Postponed until ' + shortDate(resume) + ': ' + reason, 'postponed');
             msg = '⏸ ' + o.orderNo + ' postponed';
         } else {
@@ -995,25 +1302,21 @@
         else if (Core.stageIndex(key) < Core.stageIndex('ready')) o.readyDate = null;
         await commit(o);
     }
-
     async function markReady(o) {
         if (Core.percent(o) < 100 && Core.units(o) > 0 && !confirm('Only ' + Core.produced(o) + ' of ' + Core.units(o) + ' units are logged as made. Mark ready anyway?')) return;
         await setStage(o, 'ready');
     }
-
     async function resume(o) {
         o.status = 'active'; o.postponed = null;
         stampStatus(o, localToday(), 'Resumed', 'active');
         await commit(o, { msg: '▶ ' + o.orderNo + ' resumed' });
     }
-
     async function reopen(o) {
         if (!confirm('Reopen ' + o.orderNo + '? The cancellation' + (o.refund ? ' and refund' : '') + ' will be removed from the timeline.')) return;
         o.status = 'active'; o.closed = null; o.refund = null;
         stampStatus(o, localToday(), 'Reopened', 'active');
         await commit(o, { msg: '↩ ' + o.orderNo + ' reopened' });
     }
-
     async function undoDelivery(o) {
         if (!confirm('Undo the delivery of ' + o.orderNo + '? The sale will be removed from the timeline.')) return;
         const t = localToday();
@@ -1023,39 +1326,16 @@
         stampStatus(o, t, 'Delivery undone', 'active');
         await commit(o, { msg: 'Delivery undone' });
     }
-
     async function deleteOrder(o) {
-        if (!confirm('Delete ' + o.orderNo + ' (' + o.clientName + ') and all its payments, costs and timeline entries?\n\nThis cannot be undone. To keep a record, cancel it instead.')) return;
+        if (!confirm('Delete ' + o.orderNo + ' (' + o.clientName + ') with all its items, payments, costs and timeline entries?\n\nThis cannot be undone. To keep a record, cancel it instead.')) return;
         for (const ev of AppState.events.filter(e => e.orderId === o.id)) await removeEvent(ev);
+        for (const it of itemsOf(o)) await removeItemRec(it);
         try { await window.db.delete('orders', o.id); } catch (e) { console.warn('DB delete (orders) failed:', e); }
         AppState.orders = orders().filter(x => x.id !== o.id);
-        closeModal('order-detail-modal');
-        ui.detailId = null;
+        closeModal('order-item-modal'); closeModal('order-detail-modal');
+        ui.detailId = null; ui.itemId = null;
         refresh();
         toast('Order deleted');
-    }
-
-    // ============================================
-    // EXPORT
-    // ============================================
-    function csvCell(v) {
-        let s = v == null ? '' : String(v);
-        if (/^[=+\-@]/.test(s)) s = "'" + s;        // block spreadsheet formula injection
-        return '"' + s.replace(/"/g, '""') + '"';
-    }
-    function exportOrdersCSV() {
-        const head = ['Order', 'Client', 'Phone', 'Ordered', 'Due', 'Items', 'Units', 'Value', 'Received', 'Refunded', 'Balance', 'Costs', 'Profit', 'Stage', 'Status', 'Delivered', 'Completed', 'Late entry'];
-        const rows = orders().map(o => {
-            const total = Core.total(o), c = Core.costs(o).total, closedOut = o.status === 'cancelled' || o.status === 'terminated';
-            return [o.orderNo, o.clientName, o.clientPhone, o.orderDate, o.dueDate,
-                (o.items || []).map(i => i.qty + ' x ' + i.name + ' @ ' + i.unitPrice).join('; '), Core.units(o), total,
-                Core.paid(o), Core.refunded(o), Core.outstanding(o), c, (closedOut ? Core.netPaid(o) : total) - c,
-                STAGES[Core.stageIndex(o.stage)].label, stateOf(o, localToday()).label,
-                o.delivered ? o.delivered.date : '', o.completedDate || '', o.lateEntry ? 'Yes' : 'No'];
-        });
-        const csv = [head].concat(rows).map(r => r.map(csvCell).join(',')).join('\n');
-        if (typeof downloadFile === 'function') downloadFile(csv, 'venture-flow-orders.csv', 'text/csv');
-        toast('Orders exported');
     }
 
     // ============================================
@@ -1071,21 +1351,19 @@
             const el = ev.target.closest('[data-oact]');
             if (!el) return;
             const act = el.dataset.oact;
-            const id = el.dataset.id != null ? Number(el.dataset.id) : ui.detailId;
-            const o = getOrder(act === 'open' ? id : ui.detailId);
+            const item = el.dataset.iid != null ? getItem(Number(el.dataset.iid)) : (act.startsWith('i-') ? getItem(ui.itemId) : null);
+            const o = act === 'open' ? getOrder(Number(el.dataset.id)) : (item ? getOrder(item.orderId) : getOrder(ui.detailId));
 
             switch (act) {
-                case 'new': openForm(null, false); break;
-                case 'new-late': openForm(null, true); break;
-                case 'open': openDetail(id); break;
-                case 'filter': ui.filter = el.dataset.f; renderOrders(); break;
-                case 'export': exportOrdersCSV(); break;
-                case 'add-item': document.getElementById('of-items').insertAdjacentHTML('beforeend', itemRow({ qty: 1 })); break;
+                case 'new': openForm(null, false); return;
+                case 'new-late': openForm(null, true); return;
+                case 'open': if (o) openDetail(o.id); return;
+                case 'open-item': if (item) openItem(item.id); return;
+                case 'add-item-row': document.getElementById('of-items').insertAdjacentHTML('beforeend', itemRow()); return;
                 case 'rm-item': {
-                    const rows = document.querySelectorAll('#of-items .oi-row');
-                    if (rows.length > 1) { el.closest('.oi-row').remove(); updateFormTotal(); }
+                    if (document.querySelectorAll('#of-items .oi-row').length > 1) { el.closest('.oi-row').remove(); updateFormTotal(); }
                     else toast('An order needs at least one item', 'warning');
-                    break;
+                    return;
                 }
                 default: break;
             }
@@ -1094,9 +1372,16 @@
                 case 'edit': closeModal('order-detail-modal'); openForm(o.id); break;
                 case 'pay': openEntry('payment', o.id); break;
                 case 'cost': openEntry('cost', o.id); break;
+                case 'mat': openEntry('material', o.id); break;
                 case 'prog': openEntry('progress', o.id); break;
-                case 'e-edit': openEntry(el.dataset.kind, o.id, el.dataset.eid); break;
-                case 'e-del': deleteEntry(el.dataset.kind, el.dataset.eid); break;
+                case 'add-item': openEntry('item', o.id); break;
+                case 'i-edit': openEntry('item', o.id, item.id); break;
+                case 'i-mat': openEntry('material', o.id, null, item.id); break;
+                case 'i-cost': openEntry('icost', o.id, null, item.id); break;
+                case 'i-prog': openEntry('progress', o.id, null, item.id); break;
+                case 'i-del': deleteItem(item); break;
+                case 'e-edit': openEntry(el.dataset.kind, o.id, el.dataset.eid, item ? item.id : null); break;
+                case 'e-del': deleteEntry(el.dataset.kind, el.dataset.eid, item); break;
                 case 'setstage': setStage(o, el.dataset.stage); break;
                 case 'ready': markReady(o); break;
                 case 'deliver': case 'postpone': case 'cancel': case 'terminate': openAction(act, o.id); break;
@@ -1117,9 +1402,9 @@
 
         document.addEventListener('input', ev => {
             const t = ev.target;
-            if (t.id === 'o-search') { ui.query = t.value; renderOrders(); }
-            else if (t.id === 'of-date') { updateDateHint(); syncDepDate(); }
-            else if (t.id === 'of-dep-date') { t.dataset.touched = '1'; }
+            if (t.id === 'of-date') { updateDateHint(); syncDepDate(); }
+            else if (t.id === 'of-dep-date') t.dataset.touched = '1';
+            else if (t.id === 'oe-qty' || t.id === 'oe-ucost') updateMatTotal();
             else if (t.closest && t.closest('#o-form') && (t.classList.contains('oi-qty') || t.classList.contains('oi-price') || t.id === 'of-discount')) updateFormTotal();
         });
 
